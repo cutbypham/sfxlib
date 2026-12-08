@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "sfxlib"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "bincode",
  "chrono",
@@ -3769,6 +3769,7 @@ dependencies = [
  "notify",
  "nucleo-matcher",
  "ort",
+ "raw-window-handle",
  "realfft",
  "rfd",
  "rodio",

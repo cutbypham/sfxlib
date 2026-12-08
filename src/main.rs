@@ -97,52 +97,76 @@ fn render_waveform_icon(size: u32) -> Vec<u8> {
     }
 
     // Wide, soft white-mint glow halo behind waveform bars
-    const HEIGHTS: [f32; 13] = [5.0, 11.0, 19.0, 13.0, 24.0, 15.0, 8.0, 21.0, 26.0, 16.0, 11.0, 20.0, 8.0];
-    let glow_pad = (3.5 * scale).ceil() as i32;
-    let bar_w = (2.0 * scale).max(1.0);
-    for (i, &h) in HEIGHTS.iter().enumerate() {
-        let bx = (8.0 + i as f32 * 4.0) * scale;
-        let bh = h * scale;
-        let top = (s * 0.5 - bh).max(4.0 * scale);
-        let bot = (s * 0.5 + bh).min(s - 4.0 * scale);
-        let x0 = (bx - glow_pad as f32).floor() as i32;
-        let x1 = (bx + bar_w + glow_pad as f32).ceil() as i32;
-        let y0 = (top - glow_pad as f32).floor() as i32;
-        let y1 = (bot + glow_pad as f32).ceil() as i32;
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let fx = x as f32 + 0.5;
-                let fy = y as f32 + 0.5;
-                let dx = (bx - fx).max(0.0).max(fx - (bx + bar_w));
-                let dy = (top - fy).max(0.0).max(fy - bot);
-                let d = (dx * dx + dy * dy).sqrt() / (glow_pad as f32);
-                if d < 1.0 {
-                    let falloff = (1.0 - d).powf(2.0);
-                    blend_px(&mut rgba, x, y, 225.0, 255.0, 235.0, falloff * 115.0);
+    if size <= 24 {
+        // Dedicated small-icon layout so bars stay separated and crisp at 16x16–24x24
+        const SMALL_HEIGHTS: [f32; 5] = [0.28, 0.62, 0.80, 0.56, 0.36];
+        let bar_w = (size as f32 / 16.0).round().max(1.0) as i32;
+        let step = ((size as f32 - 4.0 * scale) / SMALL_HEIGHTS.len() as f32).max((bar_w + 1) as f32);
+        let start_x = ((size as f32 - (SMALL_HEIGHTS.len() as f32 - 1.0) * step - bar_w as f32) * 0.5).round();
+        for (i, &frac) in SMALL_HEIGHTS.iter().enumerate() {
+            let bx = (start_x + i as f32 * step).round() as i32;
+            let bh = (s * 0.42 * frac).max(2.0);
+            let top = (s * 0.5 - bh).floor() as i32;
+            let bot = (s * 0.5 + bh).ceil() as i32;
+            for y in top..bot {
+                for x in bx..(bx + bar_w) {
+                    blend_px(&mut rgba, x + 1, y + 1, 10.0, 90.0, 40.0, 95.0);
+                }
+            }
+            for y in top..bot {
+                for x in bx..(bx + bar_w) {
+                    blend_px(&mut rgba, x, y, 255.0, 255.0, 255.0, 255.0);
                 }
             }
         }
-    }
-
-    // Crisp bright white waveform bars with a soft green-tinted shadow
-    let shadow_off = scale.round().max(1.0) as i32;
-    for (i, &h) in HEIGHTS.iter().enumerate() {
-        let bx = (8.0 + i as f32 * 4.0) * scale;
-        let bh = h * scale;
-        let top = (s * 0.5 - bh).max(4.0 * scale);
-        let bot = (s * 0.5 + bh).min(s - 5.0 * scale);
-        let x0 = bx.floor() as i32;
-        let x1 = (bx + bar_w).ceil() as i32;
-        let y0 = top.floor() as i32;
-        let y1 = bot.ceil() as i32;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                blend_px(&mut rgba, x + shadow_off, y + shadow_off, 10.0, 90.0, 40.0, 110.0);
+    } else {
+        const HEIGHTS: [f32; 13] = [5.0, 11.0, 19.0, 13.0, 24.0, 15.0, 8.0, 21.0, 26.0, 16.0, 11.0, 20.0, 8.0];
+        let glow_pad = (3.5 * scale).ceil() as i32;
+        let bar_w = (2.0 * scale).max(1.0);
+        for (i, &h) in HEIGHTS.iter().enumerate() {
+            let bx = (8.0 + i as f32 * 4.0) * scale;
+            let bh = h * scale;
+            let top = (s * 0.5 - bh).max(4.0 * scale);
+            let bot = (s * 0.5 + bh).min(s - 4.0 * scale);
+            let x0 = (bx - glow_pad as f32).floor() as i32;
+            let x1 = (bx + bar_w + glow_pad as f32).ceil() as i32;
+            let y0 = (top - glow_pad as f32).floor() as i32;
+            let y1 = (bot + glow_pad as f32).ceil() as i32;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let fx = x as f32 + 0.5;
+                    let fy = y as f32 + 0.5;
+                    let dx = (bx - fx).max(0.0).max(fx - (bx + bar_w));
+                    let dy = (top - fy).max(0.0).max(fy - bot);
+                    let d = (dx * dx + dy * dy).sqrt() / (glow_pad as f32);
+                    if d < 1.0 {
+                        let falloff = (1.0 - d).powf(2.0);
+                        blend_px(&mut rgba, x, y, 225.0, 255.0, 235.0, falloff * 115.0);
+                    }
+                }
             }
         }
-        for y in y0..y1 {
-            for x in x0..x1 {
-                blend_px(&mut rgba, x, y, 255.0, 255.0, 255.0, 255.0);
+
+        // Crisp bright white waveform bars with a soft green-tinted shadow
+        let shadow_off = scale.round().max(1.0) as i32;
+        for (i, &h) in HEIGHTS.iter().enumerate() {
+            let bx = (8.0 + i as f32 * 4.0) * scale;
+            let bh = h * scale;
+            let top = (s * 0.5 - bh).max(4.0 * scale);
+            let bot = (s * 0.5 + bh).min(s - 5.0 * scale);
+            let x0 = bx.floor() as i32;
+            let x1 = (bx + bar_w).ceil() as i32;
+            let y0 = top.floor() as i32;
+            let y1 = bot.ceil() as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    blend_px(&mut rgba, x + shadow_off, y + shadow_off, 10.0, 90.0, 40.0, 110.0);
+                }
+            }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    blend_px(&mut rgba, x, y, 255.0, 255.0, 255.0, 255.0);
+                }
             }
         }
     }
@@ -169,6 +193,64 @@ fn render_waveform_icon(size: u32) -> Vec<u8> {
     }
 
     rgba
+}
+
+#[cfg(windows)]
+fn create_hicon_from_rgba(size: u32, rgba: &[u8]) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::UI::WindowsAndMessaging::CreateIcon;
+
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(px[3]);
+    }
+    let and_stride = ((size + 31) / 32) * 4;
+    let and_mask = vec![0u8; (and_stride * size) as usize];
+    unsafe {
+        CreateIcon(
+            None,
+            size as i32,
+            size as i32,
+            1,
+            32,
+            and_mask.as_ptr(),
+            bgra.as_ptr(),
+        )
+        .ok()
+    }
+}
+
+/// Sets native `ICON_SMALL` (title bar) and `ICON_BIG` (Alt+Tab/taskbar) at exact system metrics
+/// so Windows does not downscale a single 64x64 icon into a blurry 16x16 title-bar icon.
+#[cfg(windows)]
+pub(crate) fn apply_crisp_titlebar_icon(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    };
+
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut _);
+
+    unsafe {
+        let sm_size = (GetSystemMetrics(SM_CXSMICON) as u32).max(16);
+        let lg_size = (GetSystemMetrics(SM_CXICON) as u32).max(32);
+
+        if let Some(h_small) = create_hicon_from_rgba(sm_size, &render_waveform_icon(sm_size)) {
+            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(h_small.0 as isize));
+        }
+        if let Some(h_big) = create_hicon_from_rgba(lg_size, &render_waveform_icon(lg_size)) {
+            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(h_big.0 as isize));
+        }
+    }
 }
 
 fn main() -> eframe::Result<()> {

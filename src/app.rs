@@ -160,6 +160,9 @@ pub struct SoundBrowserApp {
 
 impl SoundBrowserApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        crate::apply_crisp_titlebar_icon(cc);
+
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(30, 30, 32);
         visuals.extreme_bg_color = Color32::from_rgb(20, 20, 22);
