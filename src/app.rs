@@ -135,6 +135,7 @@ pub struct SoundBrowserApp {
     auto_switch_resolve: bool,
     path_col_width: f32,
     move_mode: bool,
+    show_shortcuts: bool,
     status_error: Option<String>,
 
     favorites: HashSet<String>,
@@ -211,6 +212,7 @@ impl SoundBrowserApp {
             auto_switch_resolve: config.auto_switch_resolve,
             path_col_width: config.path_col_width.unwrap_or(360.0).max(220.0),
             move_mode: false,
+            show_shortcuts: false,
             status_error,
             favorites: config.favorites,
             expanded_folders: config.expanded_folders,
@@ -865,6 +867,11 @@ impl SoundBrowserApp {
             self.move_mode = !self.move_mode;
             return false;
         }
+        if self.show_shortcuts
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.show_shortcuts = false;
+        }
         if self.move_mode
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -1188,6 +1195,14 @@ impl SoundBrowserApp {
                                     trigger_check = true;
                                 }
                             }
+                        }
+
+                        if ui
+                            .button(RichText::new("Shortcuts").small().color(Color32::from_gray(175)))
+                            .on_hover_text("Show keyboard shortcuts & controls")
+                            .clicked()
+                        {
+                            self.show_shortcuts = !self.show_shortcuts;
                         }
 
                         if trigger_check {
@@ -2046,8 +2061,9 @@ impl SoundBrowserApp {
                 } else {
                     "Move Track Mode Enabled (Ctrl)  -  Drag track to a folder"
                 };
+                let banner_y = if self.move_toast.is_some() { -78.0 } else { -34.0 };
                 egui::Area::new(egui::Id::new("move_mode_banner"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -34.0))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, banner_y))
                     .interactable(false)
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style())
@@ -2166,6 +2182,46 @@ impl eframe::App for SoundBrowserApp {
                     self.internal_drag = None;
                 }
             }
+        }
+
+        if self.show_shortcuts {
+            let mut open = self.show_shortcuts;
+            egui::Window::new("Keyboard Shortcuts")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    egui::Grid::new("shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 6.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            let rows = [
+                                ("Tab / Shift+Tab", "Switch focus between FOLDERS and Path list"),
+                                ("Up / Down, K / J, W / S", "Navigate tracks or folders"),
+                                ("Left / Right, H / L, A / D", "Seek ±5s (Path) or collapse/expand (FOLDERS)"),
+                                ("Space", "Play / Pause"),
+                                ("Enter", "Play selected track or toggle folder"),
+                                ("Ctrl+F", "Focus global fuzzy search (clears filters)"),
+                                ("M / Esc", "Toggle / exit Move Mode"),
+                                ("Ctrl + Drag", "Drag track to a folder to move it"),
+                                ("Ctrl+Z", "Undo last folder move"),
+                                ("F5", "Refresh library"),
+                            ];
+                            for (key, desc) in rows {
+                                ui.label(
+                                    RichText::new(key)
+                                        .strong()
+                                        .monospace()
+                                        .color(Color32::from_rgb(130, 225, 165)),
+                                );
+                                ui.label(desc);
+                                ui.end_row();
+                            }
+                        });
+                });
+            self.show_shortcuts = open;
         }
 
         // Prevent egui's internal Tab/Arrow FocusDirection from focusing buttons or rows;
