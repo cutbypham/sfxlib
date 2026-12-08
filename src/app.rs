@@ -1,0 +1,2269 @@
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+use eframe::egui;
+use egui::{Color32, FontId, Pos2, RichText, Sense, Stroke, TextFormat, Vec2};
+use egui_extras::{Column, TableBuilder};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::audio::analysis::format_duration;
+use crate::audio::player::AudioPlayer;
+use crate::cache::{
+    load_config, load_waveform_cache, save_config, save_waveform_cache, save_waveform_cache_async,
+    AppConfig, CachedSample,
+};
+use crate::drag_drop::start_file_drag;
+use crate::library::{
+    entry_has_vocal, filter_samples, FilteredSample, FolderNode, LibraryMessage, LibraryScanner,
+    SampleEntry, VocalFilter,
+};
+
+const SEARCH_INPUT_ID: &str = "fuzzy_search_input";
+
+#[derive(Clone, Debug)]
+struct MoveRecord {
+    from: PathBuf,
+    to: PathBuf,
+    file_name: String,
+    dest_folder_label: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivePane {
+    Samples,
+    Folders,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortColumn {
+    Favorite,
+    Path,
+    Bpm,
+    Note,
+    Length,
+    Vocal,
+    Modified,
+}
+
+enum DisplayRow {
+    FolderGroup {
+        folder_rel: String,
+        folder_display: String,
+        count: usize,
+        matched_indices: Vec<u32>,
+    },
+    Sample {
+        filtered_idx: usize,
+        indented: bool,
+    },
+}
+
+pub struct SoundBrowserApp {
+    egui_ctx: egui::Context,
+    player: AudioPlayer,
+    scanner: LibraryScanner,
+    active_generation: u64,
+
+    library_root: Option<PathBuf>,
+    entries: Vec<SampleEntry>,
+    folder_tree: Option<FolderNode>,
+    analyzed_count: usize,
+
+    folder_filter: Option<String>,
+    favorites_only: bool,
+    vocal_filter: VocalFilter,
+    search_query: String,
+    filtered_samples: Vec<FilteredSample>,
+    display_rows: Vec<DisplayRow>,
+    display_rows_dirty: bool,
+    selected_entry_id: Option<usize>,
+
+    sort_col: SortColumn,
+    sort_asc: bool,
+    user_sorted: bool,
+    active_pane: ActivePane,
+    scroll_to_selected: bool,
+    scroll_to_folder: bool,
+    auto_play: bool,
+    auto_switch_resolve: bool,
+    move_mode: bool,
+    status_error: Option<String>,
+
+    favorites: HashSet<String>,
+    expanded_folders: HashSet<String>,
+    search_expanded_folders: HashSet<String>,
+    vocal_overrides: HashMap<String, bool>,
+    waveform_cache: HashMap<String, CachedSample>,
+    unsaved_cache_updates: usize,
+
+    _watcher: Option<RecommendedWatcher>,
+    watcher_rx: Option<Receiver<()>>,
+    pending_rescan_at: Option<Instant>,
+
+    internal_drag: Option<(usize, PathBuf, String)>,
+    undo_stack: Vec<MoveRecord>,
+    move_toast: Option<(String, Instant)>,
+}
+
+impl SoundBrowserApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(30, 30, 32);
+        visuals.extreme_bg_color = Color32::from_rgb(20, 20, 22);
+        visuals.faint_bg_color = Color32::from_rgb(37, 37, 40);
+        visuals.selection.bg_fill = Color32::from_rgb(31, 90, 143);
+        cc.egui_ctx.set_visuals(visuals);
+        cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
+
+        let mut player = AudioPlayer::new();
+        let status_error = player.init_error().map(ToString::to_string);
+        let config = load_config();
+        if let Some(vol) = config.volume {
+            player.set_volume(vol);
+        }
+        player.set_looping(config.looping);
+        let waveform_cache = load_waveform_cache();
+
+        let mut app = Self {
+            egui_ctx: cc.egui_ctx.clone(),
+            player,
+            scanner: LibraryScanner::new(),
+            active_generation: 0,
+            library_root: None,
+            entries: Vec::new(),
+            folder_tree: None,
+            analyzed_count: 0,
+            folder_filter: config.last_folder_filter,
+            favorites_only: false,
+            vocal_filter: VocalFilter::All,
+            search_query: String::new(),
+            filtered_samples: Vec::new(),
+            display_rows: Vec::new(),
+            display_rows_dirty: false,
+            selected_entry_id: None,
+            sort_col: SortColumn::Path,
+            sort_asc: true,
+            user_sorted: false,
+            active_pane: ActivePane::Samples,
+            scroll_to_selected: false,
+            scroll_to_folder: false,
+            auto_play: config.auto_play,
+            auto_switch_resolve: config.auto_switch_resolve,
+            move_mode: false,
+            status_error,
+            favorites: config.favorites,
+            expanded_folders: config.expanded_folders,
+            search_expanded_folders: HashSet::new(),
+            vocal_overrides: config.vocal_overrides,
+            waveform_cache,
+            unsaved_cache_updates: 0,
+            _watcher: None,
+            watcher_rx: None,
+            pending_rescan_at: None,
+            internal_drag: None,
+            undo_stack: Vec::new(),
+            move_toast: None,
+        };
+
+        if let Some(last_lib) = config.last_library.filter(|p| p.is_dir()) {
+            app.load_library(last_lib, false);
+        }
+
+        app
+    }
+
+    fn open_folder_dialog(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Select Sound Library Folder")
+            .pick_folder()
+        {
+            self.load_library(folder, true);
+        }
+    }
+
+    fn save_app_config(&self) {
+        save_config(&AppConfig {
+            last_library: self.library_root.clone(),
+            last_folder_filter: self.folder_filter.clone(),
+            expanded_folders: self.expanded_folders.clone(),
+            favorites: self.favorites.clone(),
+            vocal_overrides: self.vocal_overrides.clone(),
+            volume: Some(self.player.volume()),
+            looping: self.player.is_looping(),
+            auto_play: self.auto_play,
+            auto_switch_resolve: self.auto_switch_resolve,
+        });
+    }
+
+    fn toggle_vocal_override(&mut self, path_key: String, current_vocal: bool) {
+        self.vocal_overrides.insert(path_key, !current_vocal);
+        self.save_app_config();
+        if self.vocal_filter != VocalFilter::All || self.sort_col == SortColumn::Vocal {
+            self.recompute_filter();
+        }
+    }
+
+    fn toggle_favorite(&mut self, path_key: String) {
+        if !self.favorites.remove(&path_key) {
+            self.favorites.insert(path_key);
+        }
+        self.save_app_config();
+        if self.favorites_only || self.sort_col == SortColumn::Favorite {
+            self.recompute_filter();
+        }
+    }
+
+    fn load_library(&mut self, root: PathBuf, reset_folder_state: bool) {
+        self.player.stop();
+        self.entries.clear();
+        self.filtered_samples.clear();
+        self.folder_tree = None;
+        if reset_folder_state {
+            self.folder_filter = None;
+            self.expanded_folders.clear();
+        }
+        self.selected_entry_id = None;
+        self.analyzed_count = 0;
+        self.status_error = None;
+        self.pending_rescan_at = None;
+        self.library_root = Some(root.clone());
+        self.save_app_config();
+        self.start_watcher(&root);
+        self.active_generation = self.scanner.scan_directory(root);
+    }
+
+    fn rescan_current_library(&mut self) {
+        if let Some(root) = self.library_root.clone() {
+            self.pending_rescan_at = None;
+            self.active_generation = self.scanner.scan_directory(root);
+        }
+    }
+
+    fn start_watcher(&mut self, root: &PathBuf) {
+        self._watcher = None;
+        self.watcher_rx = None;
+
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let ctx = self.egui_ctx.clone();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res {
+                if !matches!(event.kind, EventKind::Access(_)) {
+                    let _ = tx.try_send(());
+                    ctx.request_repaint();
+                }
+            }
+        });
+
+        if let Ok(mut w) = watcher {
+            if w.watch(root, RecursiveMode::Recursive).is_ok() {
+                self._watcher = Some(w);
+                self.watcher_rx = Some(rx);
+            }
+        }
+    }
+
+    fn poll_watcher(&mut self) {
+        if let Some(rx) = &self.watcher_rx {
+            let mut got_event = false;
+            while rx.try_recv().is_ok() {
+                got_event = true;
+            }
+            if got_event {
+                self.pending_rescan_at = Some(Instant::now() + Duration::from_millis(600));
+            }
+        }
+        if let Some(when) = self.pending_rescan_at {
+            if Instant::now() >= when {
+                self.rescan_current_library();
+            }
+        }
+    }
+
+    fn poll_scanner(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.scanner.rx.try_recv() {
+            match msg {
+                LibraryMessage::ScanCompleted {
+                    generation,
+                    root,
+                    entries,
+                    folder_tree,
+                } if generation == self.active_generation => {
+                    self.library_root = Some(root);
+                    self.analyzed_count = entries.iter().filter(|e| e.analysis.is_some()).count();
+                    self.entries = entries;
+                    self.folder_tree = Some(folder_tree);
+                    self.recompute_filter();
+                    changed = true;
+                }
+                LibraryMessage::SampleFastAnalyzed {
+                    generation,
+                    id,
+                    result,
+                } if generation == self.active_generation => {
+                    if let Some(entry) = self.entries.get_mut(id) {
+                        let was_pending = entry.analysis.is_none() && !entry.analysis_failed;
+                        match result {
+                            Ok(analysis) => {
+                                if analysis.has_vocal.is_some() {
+                                    let key = entry.path.to_string_lossy().into_owned();
+                                    self.waveform_cache.insert(
+                                        key,
+                                        CachedSample::from_analysis(entry.modified_ts, &analysis),
+                                    );
+                                    self.unsaved_cache_updates += 1;
+                                }
+                                entry.analysis = Some(analysis);
+                            }
+                            Err(_) => entry.analysis_failed = true,
+                        }
+                        if was_pending {
+                            self.analyzed_count += 1;
+                        }
+                        changed = true;
+                    }
+                    if self.unsaved_cache_updates >= 50 {
+                        save_waveform_cache_async(self.waveform_cache.clone());
+                        self.unsaved_cache_updates = 0;
+                    }
+                }
+                LibraryMessage::SampleVocalAnalyzed {
+                    generation,
+                    id,
+                    has_vocal,
+                } if generation == self.active_generation => {
+                    if let Some(entry) = self.entries.get_mut(id) {
+                        if let Some(analysis) = &mut entry.analysis {
+                            analysis.has_vocal = Some(has_vocal);
+                            let key = entry.path.to_string_lossy().into_owned();
+                            self.waveform_cache.insert(
+                                key,
+                                CachedSample::from_analysis(entry.modified_ts, analysis),
+                            );
+                            self.unsaved_cache_updates += 1;
+                            changed = true;
+                        }
+                    }
+                    if self.unsaved_cache_updates >= 50 {
+                        save_waveform_cache_async(self.waveform_cache.clone());
+                        self.unsaved_cache_updates = 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    fn recompute_filter(&mut self) {
+        self.filtered_samples = filter_samples(
+            &self.entries,
+            self.folder_filter.as_deref(),
+            &self.search_query,
+            self.favorites_only,
+            &self.favorites,
+            self.vocal_filter,
+            &self.vocal_overrides,
+        );
+        // Preserve fuzzy relevance while typing unless the user explicitly clicked a sort column.
+        if self.search_query.trim().is_empty() || self.user_sorted {
+            self.sort_filtered();
+        }
+        self.display_rows_dirty = true;
+    }
+
+    fn ensure_display_rows(&mut self) {
+        if !self.display_rows_dirty {
+            return;
+        }
+        self.display_rows_dirty = false;
+        self.display_rows.clear();
+
+        let is_searching = !self.search_query.trim().is_empty();
+        if !is_searching {
+            self.display_rows.reserve(self.filtered_samples.len());
+            for filtered_idx in 0..self.filtered_samples.len() {
+                self.display_rows.push(DisplayRow::Sample {
+                    filtered_idx,
+                    indented: false,
+                });
+            }
+            return;
+        }
+
+        let lib_name = self
+            .library_root
+            .as_ref()
+            .and_then(|r| r.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Library");
+
+        let mut by_folder: HashMap<String, Vec<usize>> = HashMap::new();
+        for (filtered_idx, fs) in self.filtered_samples.iter().enumerate() {
+            let folder = &self.entries[fs.index].folder;
+            by_folder.entry(folder.clone()).or_default().push(filtered_idx);
+        }
+
+        let q_lower = self.search_query.trim().to_ascii_lowercase();
+        let mut grouped_folders: HashSet<String> = HashSet::new();
+        for (folder_rel, indices) in &by_folder {
+            if indices.len() > 1 && !folder_rel.is_empty() {
+                let folder_display = format!("{}/{}", lib_name, folder_rel);
+                let folder_char_len = folder_display.chars().count() as u32;
+                let first_entry = &self.entries[self.filtered_samples[indices[0]].index];
+                let first_matched = &self.filtered_samples[indices[0]].matched_indices;
+                let matched_in_folder = first_matched.iter().any(|&i| i < folder_char_len);
+                let matched_in_filename =
+                    first_entry.file_name.to_ascii_lowercase().contains(&q_lower);
+                if matched_in_folder && !matched_in_filename {
+                    grouped_folders.insert(folder_rel.clone());
+                }
+            }
+        }
+
+        let mut emitted_groups: HashSet<String> = HashSet::new();
+        for (filtered_idx, fs) in self.filtered_samples.iter().enumerate() {
+            let folder_rel = &self.entries[fs.index].folder;
+            if grouped_folders.contains(folder_rel) {
+                if emitted_groups.insert(folder_rel.clone()) {
+                    let indices = &by_folder[folder_rel];
+                    let folder_display = format!("{}/{}", lib_name, folder_rel);
+                    let folder_char_len = folder_display.chars().count() as u32;
+                    let first_matched = &self.filtered_samples[indices[0]].matched_indices;
+                    let folder_indices: Vec<u32> = first_matched
+                        .iter()
+                        .copied()
+                        .filter(|&i| i < folder_char_len)
+                        .collect();
+                    let expanded = self.search_expanded_folders.contains(folder_rel);
+                    self.display_rows.push(DisplayRow::FolderGroup {
+                        folder_rel: folder_rel.clone(),
+                        folder_display,
+                        count: indices.len(),
+                        matched_indices: folder_indices,
+                    });
+                    if expanded {
+                        for &idx in indices {
+                            self.display_rows.push(DisplayRow::Sample {
+                                filtered_idx: idx,
+                                indented: true,
+                            });
+                        }
+                    }
+                }
+            } else {
+                self.display_rows.push(DisplayRow::Sample {
+                    filtered_idx,
+                    indented: false,
+                });
+            }
+        }
+    }
+
+    fn sort_filtered(&mut self) {
+        self.display_rows_dirty = true;
+        let entries = &self.entries;
+        let favorites = &self.favorites;
+        let vocal_overrides = &self.vocal_overrides;
+        let col = self.sort_col;
+        let asc = self.sort_asc;
+
+        self.filtered_samples.sort_by(|a, b| {
+            let ea = &entries[a.index];
+            let eb = &entries[b.index];
+            let ord = match col {
+                SortColumn::Favorite => {
+                    let fa = favorites.contains(ea.path.to_string_lossy().as_ref());
+                    let fb = favorites.contains(eb.path.to_string_lossy().as_ref());
+                    fb.cmp(&fa)
+                        .then_with(|| ea.file_name.to_lowercase().cmp(&eb.file_name.to_lowercase()))
+                }
+                SortColumn::Path => ea.file_name.to_lowercase().cmp(&eb.file_name.to_lowercase()),
+                SortColumn::Bpm => {
+                    let ba = ea.analysis.as_ref().and_then(|x| x.bpm).unwrap_or(-1.0);
+                    let bb = eb.analysis.as_ref().and_then(|x| x.bpm).unwrap_or(-1.0);
+                    ba.partial_cmp(&bb).unwrap_or(Ordering::Equal)
+                }
+                SortColumn::Note => {
+                    let na = ea
+                        .analysis
+                        .as_ref()
+                        .and_then(|x| x.note.as_ref())
+                        .map(|n| n.name.as_str())
+                        .unwrap_or("~");
+                    let nb = eb
+                        .analysis
+                        .as_ref()
+                        .and_then(|x| x.note.as_ref())
+                        .map(|n| n.name.as_str())
+                        .unwrap_or("~");
+                    na.cmp(nb)
+                }
+                SortColumn::Length => {
+                    let la = ea
+                        .analysis
+                        .as_ref()
+                        .map(|x| x.duration)
+                        .unwrap_or(Duration::ZERO);
+                    let lb = eb
+                        .analysis
+                        .as_ref()
+                        .map(|x| x.duration)
+                        .unwrap_or(Duration::ZERO);
+                    la.cmp(&lb)
+                }
+                SortColumn::Vocal => {
+                    let va = entry_has_vocal(ea, vocal_overrides).unwrap_or(false);
+                    let vb = entry_has_vocal(eb, vocal_overrides).unwrap_or(false);
+                    vb.cmp(&va)
+                        .then_with(|| ea.file_name.to_lowercase().cmp(&eb.file_name.to_lowercase()))
+                }
+                SortColumn::Modified => ea.modified_ts.cmp(&eb.modified_ts),
+            };
+            if asc {
+                ord
+            } else {
+                ord.reverse()
+            }
+        });
+    }
+
+    fn move_sample_to_folder(&mut self, src_path: &PathBuf, file_name: &str, dest_rel_folder: &str) {
+        let Some(root) = &self.library_root else {
+            return;
+        };
+        let dest_dir = if dest_rel_folder.is_empty() {
+            root.clone()
+        } else {
+            root.join(dest_rel_folder.replace('/', "\\"))
+        };
+        if src_path.parent() == Some(dest_dir.as_path()) {
+            return;
+        }
+        let dest_path = dest_dir.join(file_name);
+        if dest_path.exists() {
+            self.status_error = Some(format!("Cannot move: '{}' already exists in destination", file_name));
+            return;
+        }
+        if self.player.current_path().is_some_and(|p| p == src_path.as_path()) {
+            self.player.stop();
+        }
+        match std::fs::rename(src_path, &dest_path) {
+            Ok(()) => {
+                let old_key = src_path.to_string_lossy().into_owned();
+                let new_key = dest_path.to_string_lossy().into_owned();
+                if let Some(cached) = self.waveform_cache.remove(&old_key) {
+                    self.waveform_cache.insert(new_key.clone(), cached);
+                    self.unsaved_cache_updates += 1;
+                }
+                if self.favorites.remove(&old_key) {
+                    self.favorites.insert(new_key);
+                    self.save_app_config();
+                }
+                let dest_label = if dest_rel_folder.is_empty() {
+                    root.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Library")
+                        .to_string()
+                } else {
+                    dest_rel_folder
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(dest_rel_folder)
+                        .to_string()
+                };
+                self.move_toast = Some((
+                    format!("Moved '{}' -> '{}'", file_name, dest_label),
+                    Instant::now(),
+                ));
+                self.undo_stack.push(MoveRecord {
+                    from: src_path.clone(),
+                    to: dest_path,
+                    file_name: file_name.to_string(),
+                    dest_folder_label: dest_label,
+                });
+                self.status_error = None;
+                self.rescan_current_library();
+            }
+            Err(e) => {
+                self.status_error = Some(format!("Failed to move file: {e}"));
+            }
+        }
+    }
+
+    fn undo_last_move(&mut self) {
+        let Some(rec) = self.undo_stack.pop() else {
+            return;
+        };
+        if rec.from.exists() {
+            self.status_error = Some(format!("Cannot undo: '{}' already exists at original path", rec.file_name));
+            return;
+        }
+        if self.player.current_path().is_some_and(|p| p == rec.to.as_path()) {
+            self.player.stop();
+        }
+        match std::fs::rename(&rec.to, &rec.from) {
+            Ok(()) => {
+                let old_key = rec.to.to_string_lossy().into_owned();
+                let new_key = rec.from.to_string_lossy().into_owned();
+                if let Some(cached) = self.waveform_cache.remove(&old_key) {
+                    self.waveform_cache.insert(new_key.clone(), cached);
+                    self.unsaved_cache_updates += 1;
+                }
+                if self.favorites.remove(&old_key) {
+                    self.favorites.insert(new_key);
+                    self.save_app_config();
+                }
+                self.move_toast = Some((
+                    format!("Undid move of '{}' from '{}'", rec.file_name, rec.dest_folder_label),
+                    Instant::now(),
+                ));
+                self.status_error = None;
+                self.rescan_current_library();
+            }
+            Err(e) => {
+                self.status_error = Some(format!("Failed to undo move: {e}"));
+            }
+        }
+    }
+
+    fn select_sample(&mut self, id: usize, force_play: bool) {
+        self.selected_entry_id = Some(id);
+        if let Some(entry) = self.entries.get(id) {
+            if entry.analysis.is_none() && !entry.analysis_failed {
+                self.scanner
+                    .prioritize_sample(self.active_generation, id, entry.path.clone());
+            }
+            if force_play || self.auto_play {
+                match self.player.play_file(&entry.path) {
+                    Ok(()) => self.status_error = None,
+                    Err(e) => self.status_error = Some(e),
+                }
+            }
+        }
+    }
+
+    fn selected_entry(&self) -> Option<&SampleEntry> {
+        self.selected_entry_id.and_then(|id| self.entries.get(id))
+    }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context) -> bool {
+        let search_id = egui::Id::new(SEARCH_INPUT_ID);
+        let search_focused = ctx.memory(|m| m.has_focus(search_id));
+        let tab = ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)
+        });
+        if tab {
+            if search_focused {
+                // Pressing Tab while typing in search jumps straight into the sample results list
+                self.active_pane = ActivePane::Samples;
+            } else {
+                self.active_pane = match self.active_pane {
+                    ActivePane::Samples => ActivePane::Folders,
+                    ActivePane::Folders => ActivePane::Samples,
+                };
+            }
+            if self.active_pane == ActivePane::Samples {
+                let selected_in_view = self
+                    .selected_entry_id
+                    .is_some_and(|id| self.filtered_samples.iter().any(|s| s.index == id));
+                if !selected_in_view && !self.filtered_samples.is_empty() {
+                    let first_id = self.filtered_samples[0].index;
+                    self.select_sample(first_id, false);
+                }
+                self.scroll_to_selected = true;
+            } else {
+                if self.folder_filter.is_none() {
+                    if let Some(tree) = &self.folder_tree {
+                        let mut visible = Vec::new();
+                        collect_visible_folders(tree, &self.expanded_folders, &mut visible);
+                        if let Some((first_folder, _)) = visible.first() {
+                            self.folder_filter = Some(first_folder.clone());
+                            self.save_app_config();
+                            self.recompute_filter();
+                        }
+                    }
+                }
+                self.scroll_to_folder = true;
+            }
+            return true;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
+            self.undo_last_move();
+            return false;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(search_id));
+            if !self.search_query.is_empty() {
+                let mut state = egui::TextEdit::load_state(ctx, search_id).unwrap_or_default();
+                let len = self.search_query.chars().count();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(len),
+                )));
+                state.store(ctx, search_id);
+            }
+            return false;
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            self.rescan_current_library();
+            return false;
+        }
+
+        if search_focused {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                ctx.memory_mut(|m| m.surrender_focus(search_id));
+            }
+            return false;
+        }
+
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
+            self.move_mode = !self.move_mode;
+            return false;
+        }
+        if self.move_mode
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.move_mode = false;
+            return false;
+        }
+        let (down, up, left, right, enter, space) = ctx.input_mut(|i| {
+            let mut down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::J);
+            let mut up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::K);
+            let mut left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::H);
+            let mut right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::L);
+            let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+
+            // Fallback for IMEs that emit Event::Text without matching Key::J/K/H/L
+            i.events.retain(|ev| {
+                if let egui::Event::Text(t) = ev {
+                    match t.as_str() {
+                        "j" | "J" => {
+                            down = true;
+                            return false;
+                        }
+                        "k" | "K" => {
+                            up = true;
+                            return false;
+                        }
+                        "h" | "H" => {
+                            left = true;
+                            return false;
+                        }
+                        "l" | "L" => {
+                            right = true;
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            });
+
+            (down, up, left, right, enter, space)
+        });
+
+        if space {
+            if self.player.is_playing() || self.player.is_paused() {
+                self.player.toggle_pause();
+            } else if let Some(id) = self.selected_entry_id {
+                self.select_sample(id, true);
+            }
+        }
+
+        if self.active_pane == ActivePane::Folders {
+            if let Some(tree) = &self.folder_tree {
+                let mut visible = Vec::new();
+                collect_visible_folders(tree, &self.expanded_folders, &mut visible);
+                if !visible.is_empty() {
+                    if down || up {
+                        let cur_idx = self
+                            .folder_filter
+                            .as_deref()
+                            .and_then(|f| visible.iter().position(|(p, _)| p == f));
+                        let next_idx = match (cur_idx, down) {
+                            (None, _) => 0,
+                            (Some(p), true) => (p + 1).min(visible.len() - 1),
+                            (Some(p), false) => p.saturating_sub(1),
+                        };
+                        self.folder_filter = Some(visible[next_idx].0.clone());
+                        self.scroll_to_folder = true;
+                        self.save_app_config();
+                        self.recompute_filter();
+                    } else if right || enter {
+                        if let Some(cur) = self.folder_filter.clone() {
+                            if visible.iter().any(|(p, has_kids)| p == &cur && *has_kids) {
+                                self.expanded_folders.insert(cur.clone());
+                                let id = egui::Id::new(("folder_node", &cur));
+                                let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
+                                st.set_open(true);
+                                st.store(ctx);
+                                self.save_app_config();
+                            }
+                        }
+                    } else if left {
+                        if let Some(cur) = self.folder_filter.clone() {
+                            if self.expanded_folders.remove(&cur) {
+                                let id = egui::Id::new(("folder_node", &cur));
+                                let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, false);
+                                st.set_open(false);
+                                st.store(ctx);
+                                self.save_app_config();
+                            } else if let Some((parent, _)) = cur.rsplit_once('/') {
+                                self.folder_filter = Some(parent.to_string());
+                                self.scroll_to_folder = true;
+                                self.save_app_config();
+                                self.recompute_filter();
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        if left || right {
+            if let Some(entry) = self.selected_entry().cloned() {
+                let duration = entry
+                    .analysis
+                    .as_ref()
+                    .map(|a| a.duration)
+                    .unwrap_or(Duration::ZERO);
+                let is_current = self
+                    .player
+                    .current_path()
+                    .is_some_and(|p| p == entry.path);
+                if !is_current {
+                    let _ = self.player.play_file(&entry.path);
+                }
+                let cur = self.player.position();
+                let step = Duration::from_secs(5);
+                let target = if right {
+                    let next = cur.saturating_add(step);
+                    if !duration.is_zero() {
+                        next.min(duration)
+                    } else {
+                        next
+                    }
+                } else {
+                    cur.saturating_sub(step)
+                };
+                self.player.seek(target);
+            }
+        }
+
+        if (down || up) && !self.filtered_samples.is_empty() {
+            let current_pos = self
+                .selected_entry_id
+                .and_then(|id| self.filtered_samples.iter().position(|s| s.index == id));
+            let next_pos = match (current_pos, down) {
+                (None, _) => 0,
+                (Some(p), true) => (p + 1).min(self.filtered_samples.len() - 1),
+                (Some(p), false) => p.saturating_sub(1),
+            };
+            let next_id = self.filtered_samples[next_pos].index;
+            self.scroll_to_selected = true;
+            self.select_sample(next_id, false);
+        }
+        false
+    }
+
+    fn render_top_panel(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_transport_and_waveform")
+            .exact_height(152.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                // Transport & library bar
+                ui.horizontal(|ui| {
+                    if ui.button("📂 Open Library...").clicked() {
+                        self.open_folder_dialog();
+                    }
+                    if ui
+                        .button("Refresh")
+                        .on_hover_text("Rescan library for new files (F5)")
+                        .clicked()
+                    {
+                        self.rescan_current_library();
+                    }
+
+                    ui.separator();
+
+                    let play_label = if self.player.is_playing() {
+                        "⏸ Pause"
+                    } else {
+                        "▶ Play"
+                    };
+                    if ui.button(play_label).clicked() {
+                        if self.player.is_playing() || self.player.is_paused() {
+                            self.player.toggle_pause();
+                        } else if let Some(id) = self.selected_entry_id {
+                            self.select_sample(id, true);
+                        }
+                    }
+
+                    if ui.button("⏹ Stop").clicked() {
+                        self.player.stop();
+                    }
+
+                    let mut looping = self.player.is_looping();
+                    if ui.checkbox(&mut looping, "Loop").changed() {
+                        self.player.set_looping(looping);
+                        self.save_app_config();
+                    }
+
+                    ui.separator();
+                    let cur_amp = self.player.volume();
+                    let mut db = if cur_amp <= 0.001 {
+                        -60.0_f32
+                    } else {
+                        (20.0 * cur_amp.log10()).clamp(-60.0, 0.0)
+                    };
+                    let (changed, stopped) = daw_horizontal_fader(ui, &mut db);
+                    if changed {
+                        let amp = if db <= -59.5 {
+                            0.0
+                        } else {
+                            10.0_f32.powf(db / 20.0)
+                        };
+                        self.player.set_volume(amp);
+                        self.save_app_config();
+                    } else if stopped {
+                        self.save_app_config();
+                    }
+
+                    ui.separator();
+                    if ui.checkbox(&mut self.auto_play, "AUTO-PLAY").changed() {
+                        self.save_app_config();
+                    }
+                    if ui
+                        .checkbox(&mut self.auto_switch_resolve, "Auto-Switch Resolve")
+                        .on_hover_text("Automatically bring DaVinci Resolve to the front when dragging a file (hold Ctrl + drag to move between folders)")
+                        .changed()
+                    {
+                        self.save_app_config();
+                    }
+                });
+
+                ui.add_space(4.0);
+                self.render_waveform(ui);
+            });
+    }
+
+    fn render_waveform(&mut self, ui: &mut egui::Ui) {
+        let desired_size = Vec2::new(ui.available_width(), 108.0);
+        let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        // DaVinci Resolve green waveform canvas
+        let bg_green = Color32::from_rgb(64, 126, 86);
+        painter.rect_filled(rect, 3.0, bg_green);
+        painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(38, 68, 48)));
+
+        let mid_y = rect.center().y;
+        let top_center_y = rect.top() + rect.height() * 0.25;
+        let bot_center_y = rect.top() + rect.height() * 0.75;
+
+        // Subtle zero-crossing lines for L and R channels
+        let zero_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(25, 55, 36, 130));
+        painter.line_segment(
+            [Pos2::new(rect.left(), top_center_y), Pos2::new(rect.right(), top_center_y)],
+            zero_stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.left(), bot_center_y), Pos2::new(rect.right(), bot_center_y)],
+            zero_stroke,
+        );
+        // Center channel divider
+        painter.line_segment(
+            [Pos2::new(rect.left(), mid_y), Pos2::new(rect.right(), mid_y)],
+            Stroke::new(1.2_f32, Color32::from_rgb(36, 56, 42)),
+        );
+
+        let selected = self.selected_entry().cloned();
+        if let Some(entry) = selected {
+            let duration = entry
+                .analysis
+                .as_ref()
+                .map(|a| a.duration)
+                .unwrap_or(Duration::ZERO);
+            let is_current_playing = self
+                .player
+                .current_path()
+                .is_some_and(|p| p == entry.path);
+
+            let progress = if is_current_playing && !duration.is_zero() {
+                let pos = self.player.position().as_secs_f32();
+                (pos / duration.as_secs_f32()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            if let Some(analysis) = &entry.analysis {
+                let peaks = &analysis.waveform;
+                if peaks.len() >= 2 {
+                    let ch_half_h = (rect.height() * 0.22).max(1.0);
+                    let w = rect.width();
+                    let target_cols = (w.ceil() as usize).clamp(2, peaks.len());
+                    let step = peaks.len() as f32 / target_cols as f32;
+                    let fill_color = Color32::from_rgb(218, 240, 224);
+                    let played_fill = Color32::from_rgb(238, 250, 240);
+                    let outline_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 78, 56));
+
+                    // Decimate 2400 peaks down to the widget's pixel width so we don't
+                    // tessellate redundant sub-pixel geometry every frame.
+                    let mut downsampled = Vec::with_capacity(target_cols);
+                    if target_cols == peaks.len() {
+                        downsampled.extend_from_slice(peaks);
+                    } else {
+                        for i in 0..target_cols {
+                            let start = ((i as f32) * step) as usize;
+                            let end = (((i + 1) as f32) * step).ceil() as usize;
+                            let end = end.min(peaks.len()).max(start + 1);
+                            let mut min_v = f32::INFINITY;
+                            let mut max_v = f32::NEG_INFINITY;
+                            for &(mn, mx) in &peaks[start..end] {
+                                if mn < min_v {
+                                    min_v = mn;
+                                }
+                                if mx > max_v {
+                                    max_v = mx;
+                                }
+                            }
+                            downsampled.push((min_v, max_v));
+                        }
+                    }
+
+                    let count = downsampled.len();
+                    for ch_center_y in [top_center_y, bot_center_y] {
+                        let mut mesh = egui::Mesh::default();
+                        let mut top_pts = Vec::with_capacity(count);
+                        let mut bot_pts = Vec::with_capacity(count);
+
+                        for (i, &(min_v, max_v)) in downsampled.iter().enumerate() {
+                            let t = i as f32 / (count - 1) as f32;
+                            let x = rect.left() + t * w;
+                            let y_top = ch_center_y - max_v * ch_half_h;
+                            let y_bot = (ch_center_y - min_v * ch_half_h).max(y_top + 0.8);
+                            let pt_top = Pos2::new(x, y_top);
+                            let pt_bot = Pos2::new(x, y_bot);
+                            top_pts.push(pt_top);
+                            bot_pts.push(pt_bot);
+
+                            let c = if is_current_playing && t <= progress {
+                                played_fill
+                            } else {
+                                fill_color
+                            };
+                            mesh.colored_vertex(pt_top, c);
+                            mesh.colored_vertex(pt_bot, c);
+                        }
+
+                        for i in 0..(count as u32 - 1) {
+                            let v = i * 2;
+                            mesh.add_triangle(v, v + 1, v + 2);
+                            mesh.add_triangle(v + 1, v + 3, v + 2);
+                        }
+
+                        painter.add(egui::Shape::mesh(mesh));
+                        painter.add(egui::Shape::line(top_pts, outline_stroke));
+                        painter.add(egui::Shape::line(bot_pts, outline_stroke));
+                    }
+                }
+            } else if entry.analysis_failed {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Could not decode waveform",
+                    egui::FontId::proportional(13.0),
+                    Color32::from_rgb(245, 190, 190),
+                );
+            } else {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Analyzing waveform...",
+                    egui::FontId::proportional(13.0),
+                    Color32::from_rgb(220, 240, 226),
+                );
+            }
+
+            // DaVinci Resolve red playhead line
+            if is_current_playing && (self.player.is_playing() || self.player.is_paused()) {
+                let px = rect.left() + progress * rect.width();
+                painter.line_segment(
+                    [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                    Stroke::new(3.0_f32, Color32::from_rgb(35, 35, 35)),
+                );
+                painter.line_segment(
+                    [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                    Stroke::new(1.6_f32, Color32::from_rgb(220, 52, 48)),
+                );
+            }
+
+            // Secondary hover playhead + timestamp when moving cursor over waveform
+            if response.hovered() {
+                if let Some(hover_pos) = response.hover_pos() {
+                    let hx = hover_pos.x.clamp(rect.left(), rect.right());
+                    painter.line_segment(
+                        [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                    );
+                    if !duration.is_zero() {
+                        let frac = ((hx - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        let hover_time = Duration::from_secs_f32(duration.as_secs_f32() * frac);
+                        let time_str = format_duration(hover_time);
+                        let galley = painter.layout_no_wrap(
+                            time_str,
+                            egui::FontId::monospace(10.5),
+                            Color32::WHITE,
+                        );
+                        let pill_w = galley.size().x + 8.0;
+                        let pill_h = galley.size().y + 4.0;
+                        let tx = (hx + 6.0).min(rect.right() - pill_w - 4.0);
+                        let pill_rect = egui::Rect::from_min_size(
+                            Pos2::new(tx, rect.top() + 4.0),
+                            Vec2::new(pill_w, pill_h),
+                        );
+                        painter.rect_filled(
+                            pill_rect,
+                            2.5,
+                            Color32::from_rgba_unmultiplied(16, 24, 18, 210),
+                        );
+                        painter.galley(
+                            Pos2::new(tx + 4.0, rect.top() + 6.0),
+                            galley,
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            }
+
+            // Click to seek (and restart playback if stopped/finished)
+            if response.clicked() && !duration.is_zero() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    let target = Duration::from_secs_f32(duration.as_secs_f32() * frac);
+                    let active_on_this = is_current_playing
+                        && (self.player.is_playing() || self.player.is_paused());
+                    if !active_on_this {
+                        let _ = self.player.play_file(&entry.path);
+                    }
+                    self.player.seek(target);
+                }
+            }
+
+            // Drag waveform to drag-and-drop the selected track
+            if response.drag_started() {
+                self.player.stop();
+                let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+                if self.move_mode || ctrl_held {
+                    self.internal_drag = Some((
+                        entry.id,
+                        entry.path.clone(),
+                        entry.file_name.clone(),
+                    ));
+                } else if let Err(e) = start_file_drag(&entry.path, self.auto_switch_resolve) {
+                    self.status_error = Some(e);
+                }
+            }
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Open a sound library folder and select a sample to preview its waveform",
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(215, 235, 220),
+            );
+        }
+    }
+
+    fn render_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("folders_sidebar")
+            .default_width(250.0)
+            .min_width(180.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("LIBRARIES").strong().size(12.0));
+                });
+                ui.separator();
+
+                let mut clear_folder_filter = false;
+                if let Some(root_name) = self
+                    .library_root
+                    .as_ref()
+                    .map(|r| r.file_name().and_then(|n| n.to_str()).unwrap_or("Library").to_string())
+                {
+                    ui.horizontal(|ui| {
+                        let selected = self.folder_filter.is_none();
+                        if ui
+                            .selectable_label(selected, format!("🎵 {}", root_name))
+                            .clicked()
+                        {
+                            clear_folder_filter = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} samples", self.entries.len()))
+                                    .small()
+                                    .color(Color32::from_gray(150)),
+                            );
+                        });
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("No library loaded")
+                            .small()
+                            .color(Color32::from_gray(140)),
+                    );
+                }
+                if clear_folder_filter {
+                    self.folder_filter = None;
+                    self.save_app_config();
+                    self.recompute_filter();
+                }
+
+                ui.add_space(8.0);
+                let folders_header = if self.active_pane == ActivePane::Folders {
+                    RichText::new("FOLDERS (ACTIVE)")
+                        .strong()
+                        .size(12.0)
+                        .color(Color32::from_rgb(100, 175, 255))
+                } else {
+                    RichText::new("FOLDERS").strong().size(12.0)
+                };
+                ui.label(folders_header);
+                ui.separator();
+
+                let mut clicked_folder: Option<String> = None;
+                let mut drop_target_folder: Option<String> = None;
+                let mut expanded_changed = false;
+                let current_filter = self.folder_filter.clone();
+                let is_dragging_sample = self.internal_drag.is_some();
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(tree) = &self.folder_tree {
+                            for child in tree.children.values() {
+                                render_folder_node(
+                                    ui,
+                                    child,
+                                    current_filter.as_deref(),
+                                    &mut self.expanded_folders,
+                                    &mut expanded_changed,
+                                    &mut clicked_folder,
+                                    &mut self.scroll_to_folder,
+                                    is_dragging_sample,
+                                    &mut drop_target_folder,
+                                );
+                            }
+                        }
+                    });
+
+                if let Some(target_folder) = drop_target_folder {
+                    if let Some((_, src_path, file_name)) = self.internal_drag.take() {
+                        self.move_sample_to_folder(&src_path, &file_name, &target_folder);
+                    }
+                } else if let Some(folder) = clicked_folder {
+                    self.active_pane = ActivePane::Folders;
+                    self.folder_filter = Some(folder);
+                    self.save_app_config();
+                    self.recompute_filter();
+                } else if expanded_changed {
+                    self.save_app_config();
+                }
+            });
+    }
+
+    fn render_bottom_panel(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(24.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if let Some(err) = &self.status_error {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(240, 100, 100)).small());
+                    } else if !self.entries.is_empty() && self.analyzed_count < self.entries.len() {
+                        ui.label(
+                            RichText::new(format!(
+                                "Analyzing library: {} / {}",
+                                self.analyzed_count,
+                                self.entries.len()
+                            ))
+                            .small()
+                            .color(Color32::from_gray(180)),
+                        );
+                    } else {
+                        ui.label(RichText::new("Ready").small().color(Color32::from_gray(160)));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Showing {} of {} available samples",
+                                self.filtered_samples.len(),
+                                self.entries.len()
+                            ))
+                            .small()
+                            .color(Color32::from_gray(170)),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_main_panel(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Fuzzy search bar
+            ui.horizontal(|ui| {
+                ui.label("🔍");
+                let search_resp = ui.add_sized(
+                    [ui.available_width() - 28.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.search_query)
+                        .id(egui::Id::new(SEARCH_INPUT_ID))
+                        .hint_text("Fuzzy search by name, folder, BPM, or note..."),
+                );
+                if search_resp.changed() {
+                    self.user_sorted = false;
+                    self.search_expanded_folders.clear();
+                    self.recompute_filter();
+                }
+                if ui.button("x").clicked() && !self.search_query.is_empty() {
+                    self.search_query.clear();
+                    self.user_sorted = false;
+                    self.search_expanded_folders.clear();
+                    self.recompute_filter();
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Sononym-style green filter summary bar
+            let bar_rect = ui.available_rect_before_wrap();
+            let bar_height = 24.0;
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(bar_rect.width(), bar_height),
+                Sense::hover(),
+            );
+            ui.painter()
+                .rect_filled(rect, 2.0, Color32::from_rgb(56, 98, 56));
+
+            let mut clear_folder = false;
+            let mut toggle_fav_filter = false;
+            let mut next_vocal_filter: Option<VocalFilter> = None;
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(8.0, 2.0))),
+                |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Showing {} samples",
+                            self.filtered_samples.len()
+                        ))
+                        .color(Color32::WHITE)
+                        .small(),
+                    );
+                    if let Some(folder) = &self.folder_filter {
+                        ui.label(
+                            RichText::new(format!("in folder '.../{}'", folder))
+                                .color(Color32::from_rgb(220, 245, 220))
+                                .small(),
+                        );
+                        if ui.small_button("Remove All Filters").clicked() {
+                            clear_folder = true;
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fav_label = if self.favorites_only {
+                            "Favorites Only"
+                        } else {
+                            "Favorites"
+                        };
+                        if ui.selectable_label(self.favorites_only, fav_label).clicked() {
+                            toggle_fav_filter = true;
+                        }
+                        let (vocal_lbl, vocal_active) = match self.vocal_filter {
+                            VocalFilter::All => ("Vocal / Inst", false),
+                            VocalFilter::VocalOnly => ("Vocal Only", true),
+                            VocalFilter::InstrumentalOnly => ("Inst Only", true),
+                        };
+                        if ui.selectable_label(vocal_active, vocal_lbl).clicked() {
+                            next_vocal_filter = Some(match self.vocal_filter {
+                                VocalFilter::All => VocalFilter::VocalOnly,
+                                VocalFilter::VocalOnly => VocalFilter::InstrumentalOnly,
+                                VocalFilter::InstrumentalOnly => VocalFilter::All,
+                            });
+                        }
+                    });
+                });
+            });
+
+            if clear_folder {
+                self.folder_filter = None;
+                self.save_app_config();
+                self.recompute_filter();
+            } else if toggle_fav_filter {
+                self.favorites_only = !self.favorites_only;
+                self.recompute_filter();
+            } else if let Some(vf) = next_vocal_filter {
+                self.vocal_filter = vf;
+                self.recompute_filter();
+            }
+
+            ui.add_space(4.0);
+
+            // Sample table
+            let mut sort_clicked: Option<SortColumn> = None;
+            let mut row_clicked: Option<usize> = None;
+            let mut drag_started_sample: Option<(usize, PathBuf, String)> = None;
+            let mut fav_toggled_path: Option<String> = None;
+            let mut vocal_toggled: Option<(String, bool)> = None;
+            let mut search_folder_toggled: Option<String> = None;
+            let is_searching = !self.search_query.trim().is_empty();
+            self.ensure_display_rows();
+
+            let table_scroll = egui::ScrollArea::horizontal().auto_shrink([false, false]);
+            table_scroll.show(ui, |ui| {
+                let path_col = if is_searching {
+                    Column::auto().at_least(360.0)
+                } else {
+                    Column::initial(360.0).at_least(220.0)
+                };
+                let mut table = TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .sense(Sense::click_and_drag())
+                    .column(path_col)
+                    .column(Column::exact(32.0))
+                    .column(Column::initial(72.0).at_least(55.0))
+                    .column(Column::initial(78.0).at_least(60.0))
+                    .column(Column::initial(92.0).at_least(75.0))
+                    .column(Column::initial(70.0).at_least(60.0))
+                    .column(Column::initial(140.0).at_least(100.0));
+
+                if self.scroll_to_selected {
+                    if let Some(sel_id) = self.selected_entry_id {
+                        if let Some(row_pos) = self.display_rows.iter().position(|r| {
+                            matches!(
+                                r,
+                                DisplayRow::Sample { filtered_idx, .. }
+                                    if self.filtered_samples[*filtered_idx].index == sel_id
+                            )
+                        }) {
+                            table = table.scroll_to_row(row_pos, Some(egui::Align::Center));
+                        }
+                    }
+                    self.scroll_to_selected = false;
+                }
+
+                table
+                    .header(24.0, |mut header| {
+                        header.col(|ui| {
+                            let path_title = if self.active_pane == ActivePane::Samples {
+                                "Path (ACTIVE)"
+                            } else {
+                                "Path"
+                            };
+                            if header_cell(ui, path_title, self.sort_col == SortColumn::Path, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Path);
+                            }
+                        });
+                        header.col(|ui| {
+                            if star_header_cell(ui, self.sort_col == SortColumn::Favorite, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Favorite);
+                            }
+                        });
+                        header.col(|ui| {
+                            if header_cell(ui, "BPM", self.sort_col == SortColumn::Bpm, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Bpm);
+                            }
+                        });
+                        header.col(|ui| {
+                            if header_cell(ui, "Note", self.sort_col == SortColumn::Note, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Note);
+                            }
+                        });
+                        header.col(|ui| {
+                            if header_cell(ui, "Length", self.sort_col == SortColumn::Length, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Length);
+                            }
+                        });
+                        header.col(|ui| {
+                            if header_cell(ui, "Type", self.sort_col == SortColumn::Vocal, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Vocal);
+                            }
+                        });
+                        header.col(|ui| {
+                            if header_cell(
+                                ui,
+                                "Date Modified",
+                                self.sort_col == SortColumn::Modified,
+                                self.sort_asc,
+                            ) {
+                                sort_clicked = Some(SortColumn::Modified);
+                            }
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(22.0, self.display_rows.len(), |mut row| {
+                            match &self.display_rows[row.index()] {
+                                DisplayRow::FolderGroup {
+                                    folder_rel,
+                                    folder_display,
+                                    count,
+                                    matched_indices,
+                                } => {
+                                    let expanded = self.search_expanded_folders.contains(folder_rel);
+                                    let prefix = if expanded { "v 📁 " } else { "> 📁 " };
+                                    let prefix_chars = prefix.chars().count() as u32;
+                                    let shifted: Vec<u32> =
+                                        matched_indices.iter().map(|&i| i + prefix_chars).collect();
+                                    let full_text = format!("{}{}  ({})", prefix, folder_display, count);
+                                    let job = build_highlighted_path_job(&full_text, &shifted);
+
+                                    row.col(|ui| {
+                                        let resp = ui.add(
+                                            egui::Label::new(job)
+                                                .selectable(false)
+                                                .wrap_mode(egui::TextWrapMode::Extend)
+                                                .sense(Sense::click()),
+                                        );
+                                        if resp.clicked() {
+                                            search_folder_toggled = Some(folder_rel.clone());
+                                        }
+                                    });
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+                                    row.col(|_ui| {});
+
+                                    if row.response().clicked() {
+                                        search_folder_toggled = Some(folder_rel.clone());
+                                    }
+                                }
+                                DisplayRow::Sample {
+                                    filtered_idx,
+                                    indented,
+                                } => {
+                                    let filtered = &self.filtered_samples[*filtered_idx];
+                                    let entry = &self.entries[filtered.index];
+                                    let is_selected = self.selected_entry_id == Some(entry.id);
+                                    let path_key = entry.path.to_string_lossy().into_owned();
+                                    let is_fav = self.favorites.contains(&path_key);
+                                    let vocal_state = entry_has_vocal(entry, &self.vocal_overrides);
+
+                                    row.set_selected(is_selected);
+
+                                    row.col(|ui| {
+                                        let widget = if is_searching && !*indented {
+                                            let job = build_highlighted_path_job(
+                                                &entry.display_path,
+                                                &filtered.matched_indices,
+                                            );
+                                            egui::Label::new(job)
+                                                .selectable(false)
+                                                .wrap_mode(egui::TextWrapMode::Extend)
+                                                .sense(Sense::click_and_drag())
+                                        } else {
+                                            let name = if *indented {
+                                                format!("    {}", entry.file_name)
+                                            } else {
+                                                entry.file_name.clone()
+                                            };
+                                            egui::Label::new(name)
+                                                .selectable(false)
+                                                .wrap_mode(egui::TextWrapMode::Extend)
+                                                .sense(Sense::click_and_drag())
+                                        };
+                                        let label_resp = ui.add(widget).on_hover_text(format!(
+                                            "{}\n(Drag: import to Resolve | Ctrl+Drag: move to folder)",
+                                            entry.display_path
+                                        ));
+                                        if label_resp.clicked() {
+                                            row_clicked = Some(entry.id);
+                                        }
+                                        if label_resp.drag_started() {
+                                            drag_started_sample = Some((
+                                                entry.id,
+                                                entry.path.clone(),
+                                                entry.file_name.clone(),
+                                            ));
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        if star_cell_button(ui, is_fav) {
+                                            fav_toggled_path = Some(path_key.clone());
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        let text = match &entry.analysis {
+                                            Some(a) => a
+                                                .bpm
+                                                .map(|b| format!("{:.2}", b))
+                                                .unwrap_or_else(|| "-".to_string()),
+                                            None if entry.analysis_failed => "-".to_string(),
+                                            None => "...".to_string(),
+                                        };
+                                        ui.label(text);
+                                    });
+                                    row.col(|ui| {
+                                        let text = match &entry.analysis {
+                                            Some(a) => a
+                                                .note
+                                                .as_ref()
+                                                .map(|n| n.format_display())
+                                                .unwrap_or_else(|| "-".to_string()),
+                                            None if entry.analysis_failed => "-".to_string(),
+                                            None => "...".to_string(),
+                                        };
+                                        ui.label(text);
+                                    });
+                                    row.col(|ui| {
+                                        let text = match &entry.analysis {
+                                            Some(a) => format_duration(a.duration),
+                                            None if entry.analysis_failed => "-".to_string(),
+                                            None => "...".to_string(),
+                                        };
+                                        ui.label(text);
+                                    });
+                                    row.col(|ui| {
+                                        if let Some(is_vocal) = vocal_state {
+                                            if vocal_badge_cell(ui, is_vocal) {
+                                                vocal_toggled = Some((path_key, is_vocal));
+                                            }
+                                        } else {
+                                            ui.label("...");
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(&entry.modified_display);
+                                    });
+
+                                    let resp = row.response();
+                                    if resp.clicked() {
+                                        row_clicked = Some(entry.id);
+                                    }
+                                    if resp.drag_started() && drag_started_sample.is_none() {
+                                        drag_started_sample = Some((
+                                            entry.id,
+                                            entry.path.clone(),
+                                            entry.file_name.clone(),
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+
+            if let Some(folder_rel) = search_folder_toggled {
+                if !self.search_expanded_folders.remove(&folder_rel) {
+                    self.search_expanded_folders.insert(folder_rel);
+                }
+                self.display_rows_dirty = true;
+            } else if let Some(col) = sort_clicked {
+                if self.sort_col == col {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_col = col;
+                    self.sort_asc = true;
+                }
+                self.user_sorted = true;
+                self.sort_filtered();
+            }
+
+            if let Some(key) = fav_toggled_path {
+                self.toggle_favorite(key);
+            } else if let Some((key, cur)) = vocal_toggled {
+                self.toggle_vocal_override(key, cur);
+            } else if let Some(sample) = drag_started_sample {
+                self.player.stop();
+                let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
+                if self.move_mode || ctrl_held {
+                    self.internal_drag = Some(sample);
+                } else if let Err(e) = start_file_drag(&sample.1, self.auto_switch_resolve) {
+                    self.status_error = Some(e);
+                }
+            } else if let Some(id) = row_clicked {
+                self.active_pane = ActivePane::Samples;
+                self.select_sample(id, false);
+            }
+
+            // Show Vim-like Move Mode / Ctrl-held indicator badge
+            let ctrl_held = ctx.input(|i| i.modifiers.ctrl);
+            if self.move_mode || ctrl_held {
+                let badge_text = if self.move_mode {
+                    "-- MOVE MODE --  Drag track to a folder (press M or Esc to exit)"
+                } else {
+                    "Move Track Mode Enabled (Ctrl)  -  Drag track to a folder"
+                };
+                egui::Area::new(egui::Id::new("move_mode_banner"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -34.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(Color32::from_rgb(38, 78, 52))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(100, 225, 135)))
+                            .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(badge_text)
+                                        .color(Color32::from_rgb(230, 250, 235))
+                                        .strong()
+                                        .small(),
+                                );
+                            });
+                    });
+            }
+
+            // Show floating undo toast/message box after moving a file (auto-hide after 5s)
+            if let Some((msg, shown_at)) = self.move_toast.clone() {
+                if shown_at.elapsed() >= Duration::from_secs(5) {
+                    self.move_toast = None;
+                } else {
+                    let mut do_undo = false;
+                    let mut dismiss = false;
+                    egui::Area::new(egui::Id::new("move_undo_toast"))
+                        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -34.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(Color32::from_rgb(42, 46, 52))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(77, 166, 255)))
+                                .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&msg).color(Color32::WHITE).small());
+                                        if !self.undo_stack.is_empty()
+                                            && ui.button("Undo (Ctrl+Z)").clicked()
+                                        {
+                                            do_undo = true;
+                                        }
+                                        if ui.small_button("x").clicked() {
+                                            dismiss = true;
+                                        }
+                                    });
+                                });
+                        });
+                    if do_undo {
+                        self.undo_last_move();
+                    } else if dismiss {
+                        self.move_toast = None;
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for SoundBrowserApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_watcher();
+        let updated = self.poll_scanner();
+        let tab_pressed = self.handle_keyboard(ctx);
+
+        self.render_top_panel(ctx);
+        self.render_sidebar(ctx);
+        self.render_bottom_panel(ctx);
+        self.render_main_panel(ctx);
+
+        // Handle active Ctrl+Drag internal folder move
+        if let Some((_, _, name)) = self.internal_drag.clone() {
+            let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+            let still_down = ctx.input(|i| i.pointer.primary_down());
+            match pointer_pos {
+                Some(pos) if still_down => {
+                    ctx.request_repaint();
+                    egui::Area::new(egui::Id::new("drag_ghost"))
+                        .fixed_pos(pos + Vec2::new(14.0, 14.0))
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(Color32::from_rgb(31, 90, 143))
+                                .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Move '{}'", name))
+                                            .color(Color32::WHITE)
+                                            .small(),
+                                    );
+                                });
+                        });
+                }
+                _ => {
+                    self.internal_drag = None;
+                }
+            }
+        }
+
+        // Prevent egui's internal Tab/Arrow FocusDirection from focusing buttons or rows;
+        // only the search input may hold egui focus (and never on a frame where Tab was pressed).
+        let search_id = egui::Id::new(SEARCH_INPUT_ID);
+        ctx.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                if tab_pressed || focused != search_id {
+                    m.surrender_focus(focused);
+                }
+            }
+        });
+
+        // Keep repainting smoothly while audio is playing, background analysis is running,
+        // or a debounced folder rescan / toast is active. Otherwise sleep until input or
+        // watcher `ctx.request_repaint()`.
+        if self.player.is_playing()
+            || updated
+            || self.analyzed_count < self.entries.len()
+            || self.pending_rescan_at.is_some()
+            || self.move_toast.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_app_config();
+        if self.unsaved_cache_updates > 0 {
+            save_waveform_cache(&self.waveform_cache);
+            self.unsaved_cache_updates = 0;
+        }
+    }
+}
+
+fn build_highlighted_path_job(path: &str, matched_indices: &[u32]) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let normal = TextFormat {
+        font_id: FontId::proportional(13.0),
+        color: Color32::from_gray(215),
+        ..Default::default()
+    };
+    let highlight = TextFormat {
+        font_id: FontId::proportional(13.0),
+        color: Color32::from_rgb(255, 200, 60),
+        background: Color32::from_rgba_unmultiplied(255, 200, 60, 35),
+        ..Default::default()
+    };
+
+    let mut run = String::new();
+    let mut run_highlighted = false;
+    for (idx, ch) in path.chars().enumerate() {
+        let is_match = matched_indices.contains(&(idx as u32));
+        if idx > 0 && is_match != run_highlighted {
+            job.append(&run, 0.0, if run_highlighted { highlight.clone() } else { normal.clone() });
+            run.clear();
+        }
+        run_highlighted = is_match;
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        job.append(&run, 0.0, if run_highlighted { highlight } else { normal });
+    }
+    job
+}
+
+fn db_to_fader_frac(db: f32) -> f32 {
+    1.0 - (-db / 60.0).clamp(0.0, 1.0).sqrt()
+}
+
+fn fader_frac_to_db(frac: f32) -> f32 {
+    let inv = (1.0 - frac.clamp(0.0, 1.0)).powi(2);
+    (-60.0 * inv).round()
+}
+
+fn daw_horizontal_fader(ui: &mut egui::Ui, db: &mut f32) -> (bool, bool) {
+    let db_text = if *db <= -59.5 {
+        "-inf dB".to_string()
+    } else {
+        format!("{:.0} dB", *db)
+    };
+    ui.label(RichText::new(db_text).monospace().small());
+
+    let desired = Vec2::new(175.0, 20.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let mut changed = false;
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            *db = fader_frac_to_db(frac);
+            changed = true;
+        }
+    }
+
+    let painter = ui.painter_at(rect);
+
+    // Horizontal dB fader track
+    let track_rect = egui::Rect::from_min_max(
+        Pos2::new(rect.left(), rect.center().y - 2.0),
+        Pos2::new(rect.right(), rect.center().y + 2.0),
+    );
+    painter.rect_filled(track_rect, 1.5, Color32::from_rgb(16, 16, 18));
+    painter.rect_stroke(track_rect, 1.5, Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 62)));
+
+    // dB scale tick marks along the non-linear DAW curve (-50, -40, -30, -20, -15, -10, -5, 0)
+    for tick_db in [-50.0_f32, -40.0, -30.0, -20.0, -15.0, -10.0, -5.0, 0.0] {
+        let t = db_to_fader_frac(tick_db);
+        let tx = rect.left() + t * rect.width();
+        painter.line_segment(
+            [
+                Pos2::new(tx, track_rect.bottom() + 1.5),
+                Pos2::new(tx, track_rect.bottom() + 4.5),
+            ],
+            Stroke::new(1.0_f32, Color32::from_gray(95)),
+        );
+    }
+
+    // DAW fader cap
+    let fader_frac = db_to_fader_frac(*db);
+    let cap_x = (rect.left() + fader_frac * rect.width()).clamp(rect.left() + 5.0, rect.right() - 5.0);
+    let cap_rect = egui::Rect::from_center_size(
+        Pos2::new(cap_x, rect.center().y),
+        Vec2::new(10.0, 13.0),
+    );
+    painter.rect_filled(cap_rect, 1.5, Color32::from_gray(195));
+    painter.rect_stroke(cap_rect, 1.5, Stroke::new(1.0_f32, Color32::from_gray(45)));
+    painter.line_segment(
+        [
+            Pos2::new(cap_x, cap_rect.top() + 2.0),
+            Pos2::new(cap_x, cap_rect.bottom() - 2.0),
+        ],
+        Stroke::new(1.0_f32, Color32::from_gray(40)),
+    );
+
+    (changed, resp.drag_stopped())
+}
+
+fn vocal_badge_cell(ui: &mut egui::Ui, is_vocal: bool) -> bool {
+    let rect = ui.max_rect().shrink2(Vec2::new(4.0, 2.0));
+    let resp = ui.allocate_rect(rect, Sense::click());
+    let (bg, fg, text) = if is_vocal {
+        (
+            Color32::from_rgb(108, 64, 180),
+            Color32::from_rgb(240, 232, 255),
+            "Vocal",
+        )
+    } else {
+        (
+            Color32::from_rgb(52, 60, 68),
+            Color32::from_rgb(165, 180, 195),
+            "Inst",
+        )
+    };
+    ui.painter().rect_filled(rect, 3.0, bg);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.0),
+        fg,
+    );
+    resp.on_hover_text("Click to toggle Vocal / Instrumental tag").clicked()
+}
+
+fn header_cell(ui: &mut egui::Ui, label: &str, active: bool, asc: bool) -> bool {
+    let rect = ui.max_rect();
+    let resp = ui.allocate_rect(rect, Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(56, 56, 62)
+    } else {
+        Color32::from_rgb(44, 44, 48)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, bg);
+
+    let text_color = if active {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(205)
+    };
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.5),
+        text_color,
+    );
+
+    if active {
+        let cx = rect.right() - 10.0;
+        let cy = rect.center().y;
+        let pts = if asc {
+            vec![
+                Pos2::new(cx, cy - 3.0),
+                Pos2::new(cx - 3.5, cy + 2.5),
+                Pos2::new(cx + 3.5, cy + 2.5),
+            ]
+        } else {
+            vec![
+                Pos2::new(cx, cy + 3.0),
+                Pos2::new(cx - 3.5, cy - 2.5),
+                Pos2::new(cx + 3.5, cy - 2.5),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
+    }
+
+    resp.clicked()
+}
+
+fn star_header_cell(ui: &mut egui::Ui, active: bool, asc: bool) -> bool {
+    let rect = ui.max_rect();
+    let resp = ui.allocate_rect(rect, Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(56, 56, 62)
+    } else {
+        Color32::from_rgb(44, 44, 48)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, bg);
+
+    let color = if active {
+        Color32::from_rgb(255, 200, 60)
+    } else {
+        Color32::from_gray(205)
+    };
+    draw_star(painter, rect.center(), 5.5, true, color);
+
+    if active {
+        let cx = rect.right() - 5.5;
+        let cy = rect.center().y;
+        let pts = if asc {
+            vec![
+                Pos2::new(cx, cy - 2.5),
+                Pos2::new(cx - 2.5, cy + 2.0),
+                Pos2::new(cx + 2.5, cy + 2.0),
+            ]
+        } else {
+            vec![
+                Pos2::new(cx, cy + 2.5),
+                Pos2::new(cx - 2.5, cy - 2.0),
+                Pos2::new(cx + 2.5, cy - 2.0),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
+    }
+
+    resp.clicked()
+}
+
+fn star_cell_button(ui: &mut egui::Ui, is_fav: bool) -> bool {
+    let rect = ui.max_rect();
+    let resp = ui.allocate_rect(rect, Sense::click());
+    let color = if is_fav {
+        Color32::from_rgb(255, 200, 60)
+    } else if resp.hovered() {
+        Color32::from_gray(200)
+    } else {
+        Color32::from_gray(110)
+    };
+    draw_star(ui.painter(), rect.center(), 5.5, is_fav, color);
+    resp.clicked()
+}
+
+fn draw_star(painter: &egui::Painter, center: Pos2, outer_r: f32, filled: bool, color: Color32) {
+    let inner_r = outer_r * 0.42;
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+        let r = if i % 2 == 0 { outer_r } else { inner_r };
+        pts.push(Pos2::new(center.x + r * angle.cos(), center.y + r * angle.sin()));
+    }
+    if filled {
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center, color);
+        for &p in &pts {
+            mesh.colored_vertex(p, color);
+        }
+        for i in 0..10u32 {
+            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 10);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    } else {
+        painter.add(egui::Shape::closed_line(pts, Stroke::new(1.1_f32, color)));
+    }
+}
+
+fn full_width_folder_row(
+    ui: &mut egui::Ui,
+    icon_and_name: &str,
+    count_text: &str,
+    is_selected: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(40.0);
+    let height = 20.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+    let bg = if is_selected {
+        Color32::from_rgb(31, 90, 143)
+    } else if resp.hovered() {
+        Color32::from_rgb(48, 48, 54)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 3.0, bg);
+    }
+
+    let text_color = if is_selected {
+        Color32::WHITE
+    } else {
+        Color32::from_gray(210)
+    };
+    let count_color = if is_selected {
+        Color32::from_rgb(220, 235, 250)
+    } else {
+        Color32::from_gray(140)
+    };
+
+    let painter = ui.painter_at(rect);
+    painter.text(
+        Pos2::new(rect.left() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        icon_and_name,
+        FontId::proportional(13.0),
+        text_color,
+    );
+    painter.text(
+        Pos2::new(rect.right() - 6.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        count_text,
+        FontId::proportional(11.5),
+        count_color,
+    );
+
+    resp
+}
+
+fn collect_visible_folders(
+    node: &FolderNode,
+    expanded: &HashSet<String>,
+    out: &mut Vec<(String, bool)>,
+) {
+    for child in node.children.values() {
+        let has_children = !child.children.is_empty();
+        out.push((child.full_rel_path.clone(), has_children));
+        if has_children && expanded.contains(&child.full_rel_path) {
+            collect_visible_folders(child, expanded, out);
+        }
+    }
+}
+
+fn render_folder_node(
+    ui: &mut egui::Ui,
+    node: &FolderNode,
+    active_filter: Option<&str>,
+    expanded_folders: &mut HashSet<String>,
+    expanded_changed: &mut bool,
+    clicked_folder: &mut Option<String>,
+    scroll_to_selected: &mut bool,
+    is_dragging_sample: bool,
+    drop_target_folder: &mut Option<String>,
+) {
+    let is_selected = active_filter == Some(node.full_rel_path.as_str());
+    let label = format!("📁 {}", node.name);
+    let count = node.total_count.to_string();
+
+    let handle_drop = |resp: &egui::Response, ui: &egui::Ui, drop_target: &mut Option<String>| {
+        if is_dragging_sample && ui.rect_contains_pointer(resp.rect) {
+            let r = resp.rect.shrink(0.5);
+            ui.painter()
+                .rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(80, 200, 120, 45));
+            let corners = [
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+                r.left_top(),
+            ];
+            let stroke = Stroke::new(1.5_f32, Color32::from_rgb(100, 225, 135));
+            for seg in corners.windows(2) {
+                ui.painter()
+                    .add(egui::Shape::dashed_line(&[seg[0], seg[1]], stroke, 5.0, 3.5));
+            }
+            if ui.input(|i| i.pointer.primary_released()) {
+                *drop_target = Some(node.full_rel_path.clone());
+            }
+        }
+    };
+
+    if node.children.is_empty() {
+        let resp = full_width_folder_row(ui, &label, &count, is_selected);
+        handle_drop(&resp, ui, drop_target_folder);
+        if is_selected && *scroll_to_selected {
+            resp.scroll_to_me(Some(egui::Align::Center));
+            *scroll_to_selected = false;
+        }
+        if resp.clicked() {
+            *clicked_folder = Some(node.full_rel_path.clone());
+        }
+    } else {
+        let id = egui::Id::new(("folder_node", &node.full_rel_path));
+        let default_open = expanded_folders.contains(&node.full_rel_path);
+        let mut toggle_open = false;
+        let state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
+        let (_, _, body_res) = state
+            .show_header(ui, |ui| {
+                let resp = full_width_folder_row(ui, &label, &count, is_selected);
+                handle_drop(&resp, ui, drop_target_folder);
+                if is_selected && *scroll_to_selected {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                    *scroll_to_selected = false;
+                }
+                if resp.clicked() {
+                    *clicked_folder = Some(node.full_rel_path.clone());
+                }
+                if resp.double_clicked() {
+                    toggle_open = true;
+                }
+            })
+            .body(|ui| {
+                for child in node.children.values() {
+                    render_folder_node(
+                        ui,
+                        child,
+                        active_filter,
+                        expanded_folders,
+                        expanded_changed,
+                        clicked_folder,
+                        scroll_to_selected,
+                        is_dragging_sample,
+                        drop_target_folder,
+                    );
+                }
+            });
+
+        let mut is_open = body_res.is_some();
+        if toggle_open {
+            let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                default_open,
+            );
+            st.toggle(ui);
+            is_open = st.is_open();
+            st.store(ui.ctx());
+        }
+
+        if is_open != default_open {
+            if is_open {
+                expanded_folders.insert(node.full_rel_path.clone());
+            } else {
+                expanded_folders.remove(&node.full_rel_path);
+            }
+            *expanded_changed = true;
+        }
+    }
+}

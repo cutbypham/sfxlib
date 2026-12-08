@@ -1,0 +1,244 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use ort::session::Session;
+use ort::value::Tensor;
+use rustfft::num_complex::Complex32;
+use rustfft::{Fft, FftPlanner};
+
+const N_FFT: usize = 6144;
+const HOP: usize = 1024;
+const DIM_F: usize = 3072;
+const DIM_T: usize = 256;
+// 256 frames * 1024 hop = 262,144 samples (~5.94s at 44.1 kHz)
+const CHUNK_SAMPLES: usize = DIM_T * HOP;
+
+static MDX_SESSION: OnceLock<Option<Mutex<Session>>> = OnceLock::new();
+static MDX_STFT_CACHE: OnceLock<(Arc<dyn Fft<f32>>, Vec<f32>)> = OnceLock::new();
+
+fn get_stft_resources() -> &'static (Arc<dyn Fft<f32>>, Vec<f32>) {
+    MDX_STFT_CACHE.get_or_init(|| {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(N_FFT);
+        let hann: Vec<f32> = (0..N_FFT)
+            .map(|i| {
+                0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / N_FFT as f32).cos())
+            })
+            .collect();
+        (fft, hann)
+    })
+}
+
+fn find_model_path() -> Option<PathBuf> {
+    let candidates = [
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("models").join("UVR_MDXNET_Main.onnx"))),
+        Some(PathBuf::from("models").join("UVR_MDXNET_Main.onnx")),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models").join("UVR_MDXNET_Main.onnx")),
+        Some(PathBuf::from(
+            r"C:\Users\master\repos\sfxlib\models\UVR_MDXNET_Main.onnx",
+        )),
+    ];
+    candidates.into_iter().flatten().find(|p| p.exists())
+}
+
+fn get_session() -> Option<&'static Mutex<Session>> {
+    MDX_SESSION
+        .get_or_init(|| {
+            let model_path = find_model_path()?;
+            let env = ort::init().with_name("sound-browser").build().ok()?;
+            Session::builder(&env)
+                .ok()?
+                .with_intra_threads(2)
+                .ok()?
+                .commit_from_file(model_path)
+                .ok()
+                .map(Mutex::new)
+        })
+        .as_ref()
+}
+
+pub fn detect_vocal(path: &Path, samples: &[f32], sample_rate: u32) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    const VOCAL_HINTS: &[&str] = &[
+        "vocal", "vox", "acapella", "a capella", "lyric", "chorus", "singing", "choir", "voice",
+        "feat.", "feat ", "ft.", "ft ",
+    ];
+    const INST_HINTS: &[&str] = &[
+        "instrumental", "inst ", "_inst", "-inst", "(inst", "karaoke", "backing", "bgm",
+        "drum", "kick", "snare", "hat", "perc", "bass", "808", "sfx", "foley", "ambient",
+    ];
+    if VOCAL_HINTS.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    if INST_HINTS.iter().any(|k| lower.contains(k)) {
+        return false;
+    }
+
+    if samples.len() < sample_rate as usize * 2 {
+        return false;
+    }
+
+    let Some(session_mutex) = get_session() else {
+        return false;
+    };
+
+    // Resample to 44.1 kHz if needed (MDX-Net is trained at 44.1 kHz).
+    let pcm_44k = resample_to_44k(samples, sample_rate);
+    if pcm_44k.len() < CHUNK_SAMPLES {
+        return false;
+    }
+
+    // Take a ~5.94s window from the middle of the provided slice.
+    let start = (pcm_44k.len() - CHUNK_SAMPLES) / 2;
+    let window = &pcm_44k[start..start + CHUNK_SAMPLES];
+
+    let (input_tensor_data, input_rms) = build_mdx_stft_input(window);
+    if input_rms < 1e-4 {
+        return false;
+    }
+
+    let Ok(input_tensor) = Tensor::from_array(([1usize, 4, DIM_F, DIM_T], input_tensor_data))
+    else {
+        return false;
+    };
+
+    let Ok(mut session) = session_mutex.lock() else {
+        return false;
+    };
+
+    let Ok(outputs) = session.run(ort::inputs![
+        "input" => input_tensor,
+    ]) else {
+        return false;
+    };
+
+    let Ok((_, out_slice)) = outputs["output"].try_extract_tensor::<f32>() else {
+        return false;
+    };
+
+    // Compare output vocal-band STFT energy against input STFT energy.
+    // Channels 0,1 = Left real,imag; 2,3 = Right real,imag.
+    let stride = DIM_F * DIM_T;
+    if out_slice.len() < 4 * stride {
+        return false;
+    }
+
+    let mut vocal_energy = 0.0_f64;
+    let mut active_frames = 0usize;
+    // Focus on 150 Hz - 5000 Hz bins (bins ~21..700 at 44.1 kHz / 6144 FFT)
+    let bin_start = 20usize;
+    let bin_end = 700usize;
+
+    for t in 0..DIM_T {
+        let mut frame_e = 0.0_f64;
+        for f in bin_start..bin_end {
+            let idx = f * DIM_T + t;
+            let lr = out_slice[idx] as f64;
+            let li = out_slice[stride + idx] as f64;
+            frame_e += lr * lr + li * li;
+        }
+        vocal_energy += frame_e;
+        let frame_rms = (frame_e / (bin_end - bin_start) as f64).sqrt();
+        if frame_rms > input_rms as f64 * 0.25 {
+            active_frames += 1;
+        }
+    }
+
+    let vocal_rms = (vocal_energy / (DIM_T * (bin_end - bin_start)) as f64).sqrt() as f32;
+    let ratio = vocal_rms / input_rms.max(1e-6);
+    let active_frac = active_frames as f32 / DIM_T as f32;
+
+    #[cfg(test)]
+    println!(
+        "  MDX stats ({:?}): input_rms={:.4} vocal_rms={:.4} ratio={:.3} active_frac={:.3}",
+        path.file_name().unwrap_or_default(),
+        input_rms,
+        vocal_rms,
+        ratio,
+        active_frac
+    );
+
+    ratio > 0.14 && active_frac > 0.08
+}
+
+fn build_mdx_stft_input(samples: &[f32]) -> (Vec<f32>, f32) {
+    let (fft, hann) = get_stft_resources();
+
+    // Reflect/zero-pad input by N_FFT/2 on both sides so we get DIM_T centered frames
+    let pad = N_FFT / 2;
+    let mut padded = vec![0.0_f32; samples.len() + 2 * pad];
+    padded[pad..pad + samples.len()].copy_from_slice(samples);
+
+    let stride = DIM_F * DIM_T;
+    let mut data = vec![0.0_f32; 4 * stride];
+    let mut buf = vec![Complex32::new(0.0, 0.0); N_FFT];
+
+    let mut total_energy = 0.0_f64;
+    let bin_start = 20usize;
+    let bin_end = 700usize;
+
+    for t in 0..DIM_T {
+        let offset = t * HOP;
+        for i in 0..N_FFT {
+            let s = padded.get(offset + i).copied().unwrap_or(0.0);
+            buf[i] = Complex32::new(s * hann[i], 0.0);
+        }
+        fft.process(&mut buf);
+
+        for f in 0..DIM_F {
+            let c = buf[f];
+            let idx = f * DIM_T + t;
+            data[idx] = c.re;
+            data[stride + idx] = c.im;
+            data[2 * stride + idx] = c.re;
+            data[3 * stride + idx] = c.im;
+            if (bin_start..bin_end).contains(&f) {
+                total_energy += (c.re * c.re + c.im * c.im) as f64;
+            }
+        }
+    }
+
+    let input_rms = (total_energy / (DIM_T * (bin_end - bin_start)) as f64).sqrt() as f32;
+    (data, input_rms)
+}
+
+fn resample_to_44k(samples: &[f32], src_rate: u32) -> Vec<f32> {
+    if src_rate == 0 || samples.is_empty() {
+        return Vec::new();
+    }
+    if src_rate == 44_100 {
+        return samples.to_vec();
+    }
+    let ratio = src_rate as f64 / 44_100.0;
+    let out_len = ((samples.len() as f64) / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let s0 = samples[idx];
+        let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_mdx_on_neffex() {
+        let vocal_path = Path::new(r"F:\Sound\YouTube Audio library\Happy\A Year Ago - NEFFEX.wav");
+        let inst_path = Path::new(r"F:\Sound\YouTube Audio library\Happy\Believe (Instrumental) - NEFFEX.wav");
+        let inst2_path = Path::new(r"F:\Sound\YouTube Audio library\Dark\Alias - Anno Domini Beats.wav");
+        for p in [vocal_path, inst_path, inst2_path] {
+            if p.exists() {
+                let res = crate::audio::analysis::analyze_file(p).unwrap();
+                println!("{:?} -> has_vocal={:?}", p.file_name().unwrap(), res.has_vocal);
+            }
+        }
+    }
+}

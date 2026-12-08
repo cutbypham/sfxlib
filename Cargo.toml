@@ -1,0 +1,42 @@
+[package]
+name = "sfxlib"
+version = "0.1.0"
+edition = "2021"
+description = "sfxlib — Find the sound. Drop the sound. Move on. A fast Windows sound library browser built in Rust."
+
+[dependencies]
+eframe = "0.29"
+egui_extras = "0.29"
+rodio = { version = "0.19", features = ["symphonia-all"] }
+symphonia = { version = "0.5", features = ["all"] }
+walkdir = "2.5"
+nucleo-matcher = "0.3"
+rfd = "0.15"
+crossbeam-channel = "0.5"
+chrono = "0.4"
+notify = "7.0"
+ort = "2.0.0-rc.9"
+rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

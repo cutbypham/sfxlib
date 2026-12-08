@@ -1,0 +1,29 @@
+# sfxlib
+
+> *Find the sound. Drop the sound. Move on.*
+
+A fast, offline Windows sound & sample library browser built with Rust (`eframe`/`egui`, `rodio`, `symphonia`, `nucleo-matcher`, and `ort`).
+
+## Features
+- **High-Detail Waveform Preview & Seeking**: DaVinci Resolve-style green stereo waveform with red playhead and click-to-seek.
+- **Audio Playback**: Plays WAV, MP3, FLAC, OGG, AIFF, and M4A/AAC with Play/Pause, Stop, Loop, horizontal DAW dB fader (`-60 dB` to `0 dB`), and `AUTO-PLAY`.
+- **Fuzzy Search**: Instant `nucleo-matcher` fuzzy search across library-relative paths, BPM, notes, and Vocal/Inst tags—with character highlighting and collapsible folder dropdowns.
+- **Fast Background Analysis + Local ONNX Vocal Detection**:
+  - Waveforms, BPM, musical Note, and Length (`MM:SS.mmm`) scan first for instant browsing.
+  - Local `UVR_MDXNET_Main.onnx` model classifies **`Vocal`** vs **`Inst`** in the background (CPU-only, no GPU required).
+- **DaVinci Resolve Drag-and-Drop**:
+  - Drag any track (or the waveform itself) to import straight into DaVinci Resolve (with optional **`Auto-Switch Resolve`**).
+  - Hold **`Ctrl`** + drag (or press **`m`** for Vim-like Move Mode) to move tracks between folders with **`Undo (Ctrl+Z)`**.
+- **Keyboard Navigation**: `Tab` switches between `FOLDERS` and the sample list, `hjkl` / arrow keys navigate & seek `±5s`, `Ctrl+F` focuses search, `Space` toggles Play/Pause, `F5` refreshes.
+- **Live Folder Watcher & Disk Cache**: Watches your library folder for new files and caches everything in `%LOCALAPPDATA%\SoundBrowser\`.
+
+## Building on Windows
+
+1. Install **Visual Studio Build Tools** (C++ workload) and **Rust**:
+   ```powershell
+   winget install Rustlang.Rustup
+   ```
+2. Build and run:
+   ```powershell
+   cargo run --release
+   ```
