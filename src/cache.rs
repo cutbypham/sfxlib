@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
@@ -62,9 +63,33 @@ pub struct CachedSample {
     pub bpm: Option<f32>,
     pub note_name: Option<String>,
     pub note_cents: Option<i32>,
-    pub waveform: Vec<(f32, f32)>,
+    pub waveform: Vec<(i8, i8)>,
     #[serde(default)]
     pub has_vocal: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct LegacyCachedSample {
+    #[serde(default)]
+    analysis_version: u32,
+    modified_ts: i64,
+    duration_nanos: u128,
+    bpm: Option<f32>,
+    note_name: Option<String>,
+    note_cents: Option<i32>,
+    waveform: Vec<(f32, f32)>,
+    #[serde(default)]
+    has_vocal: Option<bool>,
+}
+
+#[inline]
+fn quantize_peak(v: f32) -> i8 {
+    (v.clamp(-1.0, 1.0) * 127.0).round() as i8
+}
+
+#[inline]
+fn dequantize_peak(v: i8) -> f32 {
+    v as f32 / 127.0
 }
 
 impl CachedSample {
@@ -76,7 +101,11 @@ impl CachedSample {
             bpm: analysis.bpm,
             note_name: analysis.note.as_ref().map(|n| n.name.clone()),
             note_cents: analysis.note.as_ref().map(|n| n.cents),
-            waveform: analysis.waveform.clone(),
+            waveform: analysis
+                .waveform
+                .iter()
+                .map(|&(mn, mx)| (quantize_peak(mn), quantize_peak(mx)))
+                .collect(),
             has_vocal: analysis.has_vocal,
         }
     }
@@ -93,7 +122,11 @@ impl CachedSample {
             duration: Duration::from_nanos(self.duration_nanos.min(u64::MAX as u128) as u64),
             bpm: self.bpm,
             note,
-            waveform: self.waveform.clone(),
+            waveform: self
+                .waveform
+                .iter()
+                .map(|&(mn, mx)| (dequantize_peak(mn), dequantize_peak(mx)))
+                .collect(),
             has_vocal: self.has_vocal,
         }
     }
@@ -132,11 +165,45 @@ pub fn load_waveform_cache() -> HashMap<String, CachedSample> {
     let Some(dir) = cache_dir() else {
         return HashMap::new();
     };
-    let path = dir.join("waveform_cache.json");
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let bin_path = dir.join("waveform_cache.bin");
+    if let Ok(file) = File::open(&bin_path) {
+        if let Ok(cache) = bincode::deserialize_from(BufReader::new(file)) {
+            return cache;
+        }
+    }
+
+    // One-time migration from legacy JSON cache if present.
+    let json_path = dir.join("waveform_cache.json");
+    if let Ok(file) = File::open(&json_path) {
+        if let Ok(legacy) =
+            serde_json::from_reader::<_, HashMap<String, LegacyCachedSample>>(BufReader::new(file))
+        {
+            return legacy
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        CachedSample {
+                            analysis_version: v.analysis_version,
+                            modified_ts: v.modified_ts,
+                            duration_nanos: v.duration_nanos,
+                            bpm: v.bpm,
+                            note_name: v.note_name,
+                            note_cents: v.note_cents,
+                            waveform: v
+                                .waveform
+                                .into_iter()
+                                .map(|(mn, mx)| (quantize_peak(mn), quantize_peak(mx)))
+                                .collect(),
+                            has_vocal: v.has_vocal,
+                        },
+                    )
+                })
+                .collect();
+        }
+    }
+
+    HashMap::new()
 }
 
 pub fn save_waveform_cache(cache: &HashMap<String, CachedSample>) {
@@ -144,8 +211,14 @@ pub fn save_waveform_cache(cache: &HashMap<String, CachedSample>) {
         return;
     };
     if fs::create_dir_all(&dir).is_ok() {
-        if let Ok(json) = serde_json::to_string(cache) {
-            let _ = fs::write(dir.join("waveform_cache.json"), json);
+        let tmp_path = dir.join("waveform_cache.bin.tmp");
+        let bin_path = dir.join("waveform_cache.bin");
+        if let Ok(file) = File::create(&tmp_path) {
+            if bincode::serialize_into(BufWriter::new(file), cache).is_ok() {
+                let _ = fs::rename(&tmp_path, &bin_path);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
     }
 }

@@ -21,9 +21,11 @@ const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aiff", "aif", 
 pub struct SampleEntry {
     pub id: usize,
     pub path: PathBuf,
+    pub path_key: String,
     /// Display path prefixed with the library folder name, e.g. `Sound/afro/track.wav`.
     pub display_path: String,
     pub file_name: String,
+    pub file_name_lower: String,
     /// Relative folder path using `/` separators (empty string `""` for root).
     pub folder: String,
     pub modified_display: String,
@@ -346,8 +348,10 @@ impl LibraryScanner {
                     })
                     .unwrap_or_else(|| ("-".to_string(), 0));
 
+                let path_key = path.to_string_lossy().into_owned();
+                let file_name_lower = file_name.to_lowercase();
                 let cached_analysis = disk_cache
-                    .get(&path.to_string_lossy().into_owned())
+                    .get(&path_key)
                     .filter(|c| c.modified_ts == modified_ts && c.analysis_version == ANALYSIS_VERSION)
                     .map(|c| c.to_analysis());
 
@@ -363,8 +367,10 @@ impl LibraryScanner {
                 entries.push(SampleEntry {
                     id,
                     path: path.to_path_buf(),
+                    path_key,
                     display_path,
                     file_name,
+                    file_name_lower,
                     folder,
                     modified_display,
                     modified_ts,
@@ -420,8 +426,7 @@ pub fn entry_has_vocal(
     entry: &SampleEntry,
     vocal_overrides: &std::collections::HashMap<String, bool>,
 ) -> Option<bool> {
-    let key = entry.path.to_string_lossy();
-    if let Some(&override_val) = vocal_overrides.get(key.as_ref()) {
+    if let Some(&override_val) = vocal_overrides.get(&entry.path_key) {
         return Some(override_val);
     }
     entry.analysis.as_ref().and_then(|a| a.has_vocal)
@@ -439,7 +444,7 @@ pub fn filter_samples(
 ) -> Vec<FilteredSample> {
     let trimmed = query.trim();
     let entry_matches = |entry: &SampleEntry| -> bool {
-        if favorites_only && !favorites.contains(entry.path.to_string_lossy().as_ref()) {
+        if favorites_only && !favorites.contains(&entry.path_key) {
             return false;
         }
         match vocal_filter {

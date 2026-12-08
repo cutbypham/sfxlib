@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ort::ep::DirectML;
 use ort::session::Session;
 use ort::value::TensorRef;
+use realfft::{RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex32;
-use rustfft::{Fft, FftPlanner};
 
 const N_FFT: usize = 6144;
 const HOP: usize = 1024;
@@ -15,11 +15,13 @@ const DIM_T: usize = 256;
 const CHUNK_SAMPLES: usize = DIM_T * HOP;
 
 static MDX_SESSION: OnceLock<Option<Mutex<Session>>> = OnceLock::new();
-static MDX_STFT_CACHE: OnceLock<(Arc<dyn Fft<f32>>, Vec<f32>)> = OnceLock::new();
+static MDX_STFT_CACHE: OnceLock<(Arc<dyn RealToComplex<f32>>, Vec<f32>)> = OnceLock::new();
 
 struct StftScratch {
     padded: Vec<f32>,
-    buf: Vec<Complex32>,
+    in_buf: Vec<f32>,
+    out_buf: Vec<Complex32>,
+    fft_scratch: Vec<Complex32>,
     data: Vec<f32>,
 }
 
@@ -27,18 +29,21 @@ static STFT_SCRATCH: OnceLock<Mutex<StftScratch>> = OnceLock::new();
 
 fn get_stft_scratch() -> &'static Mutex<StftScratch> {
     STFT_SCRATCH.get_or_init(|| {
+        let (fft, _) = get_stft_resources();
         let pad = N_FFT / 2;
         Mutex::new(StftScratch {
             padded: vec![0.0_f32; CHUNK_SAMPLES + 2 * pad],
-            buf: vec![Complex32::new(0.0, 0.0); N_FFT],
+            in_buf: fft.make_input_vec(),
+            out_buf: fft.make_output_vec(),
+            fft_scratch: fft.make_scratch_vec(),
             data: vec![0.0_f32; 4 * DIM_F * DIM_T],
         })
     })
 }
 
-fn get_stft_resources() -> &'static (Arc<dyn Fft<f32>>, Vec<f32>) {
+fn get_stft_resources() -> &'static (Arc<dyn RealToComplex<f32>>, Vec<f32>) {
     MDX_STFT_CACHE.get_or_init(|| {
-        let mut planner = FftPlanner::<f32>::new();
+        let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(N_FFT);
         let hann: Vec<f32> = (0..N_FFT)
             .map(|i| {
@@ -215,12 +220,16 @@ fn build_mdx_stft_input(samples: &[f32], scratch: &mut StftScratch) -> (f32, f32
         let offset = t * HOP;
         for i in 0..N_FFT {
             let s = scratch.padded.get(offset + i).copied().unwrap_or(0.0);
-            scratch.buf[i] = Complex32::new(s * hann[i], 0.0);
+            scratch.in_buf[i] = s * hann[i];
         }
-        fft.process(&mut scratch.buf);
+        let _ = fft.process_with_scratch(
+            &mut scratch.in_buf,
+            &mut scratch.out_buf,
+            &mut scratch.fft_scratch,
+        );
 
         for f in 0..DIM_F {
-            let c = scratch.buf[f];
+            let c = scratch.out_buf[f];
             let idx = f * DIM_T + t;
             scratch.data[idx] = c.re;
             scratch.data[stride + idx] = c.im;

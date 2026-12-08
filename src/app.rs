@@ -426,9 +426,8 @@ impl SoundBrowserApp {
                         let was_pending = entry.analysis.is_none() && !entry.analysis_failed;
                         match result {
                             Ok(analysis) => {
-                                let key = entry.path.to_string_lossy().into_owned();
                                 self.waveform_cache.insert(
-                                    key,
+                                    entry.path_key.clone(),
                                     CachedSample::from_analysis(entry.modified_ts, &analysis),
                                 );
                                 self.unsaved_cache_updates += 1;
@@ -466,9 +465,8 @@ impl SoundBrowserApp {
                             if was_vocal_pending {
                                 self.vocal_analyzed_count += 1;
                             }
-                            let key = entry.path.to_string_lossy().into_owned();
                             self.waveform_cache.insert(
-                                key,
+                                entry.path_key.clone(),
                                 CachedSample::from_analysis(entry.modified_ts, analysis),
                             );
                             self.unsaved_cache_updates += 1;
@@ -604,12 +602,12 @@ impl SoundBrowserApp {
             let eb = &entries[b.index];
             let ord = match col {
                 SortColumn::Favorite => {
-                    let fa = favorites.contains(ea.path.to_string_lossy().as_ref());
-                    let fb = favorites.contains(eb.path.to_string_lossy().as_ref());
+                    let fa = favorites.contains(&ea.path_key);
+                    let fb = favorites.contains(&eb.path_key);
                     fb.cmp(&fa)
-                        .then_with(|| ea.file_name.to_lowercase().cmp(&eb.file_name.to_lowercase()))
+                        .then_with(|| ea.file_name_lower.cmp(&eb.file_name_lower))
                 }
-                SortColumn::Path => ea.file_name.to_lowercase().cmp(&eb.file_name.to_lowercase()),
+                SortColumn::Path => ea.file_name_lower.cmp(&eb.file_name_lower),
                 SortColumn::Bpm => {
                     let ba = ea.analysis.as_ref().and_then(|x| x.bpm).unwrap_or(-1.0);
                     let bb = eb.analysis.as_ref().and_then(|x| x.bpm).unwrap_or(-1.0);
@@ -1838,8 +1836,7 @@ impl SoundBrowserApp {
                                     let filtered = &self.filtered_samples[*filtered_idx];
                                     let entry = &self.entries[filtered.index];
                                     let is_selected = self.selected_entry_id == Some(entry.id);
-                                    let path_key = entry.path.to_string_lossy().into_owned();
-                                    let is_fav = self.favorites.contains(&path_key);
+                                    let is_fav = self.favorites.contains(&entry.path_key);
                                     let vocal_state = entry_has_vocal(entry, &self.vocal_overrides);
 
                                     row.set_selected(is_selected);
@@ -1927,13 +1924,14 @@ impl SoundBrowserApp {
                                     });
                                     row.col(|ui| {
                                         if star_cell_button(ui, is_fav) {
-                                            fav_toggled_path = Some(path_key.clone());
+                                            fav_toggled_path = Some(entry.path_key.clone());
                                         }
                                     });
                                     row.col(|ui| {
                                         if let Some(is_vocal) = vocal_state {
                                             if vocal_badge_cell(ui, is_vocal) {
-                                                vocal_toggled = Some((path_key, is_vocal));
+                                                vocal_toggled =
+                                                    Some((entry.path_key.clone(), is_vocal));
                                             }
                                         } else {
                                             ui.label("...");

@@ -3,8 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use rustfft::num_complex::Complex32;
-use rustfft::{Fft, FftPlanner};
+use realfft::{RealFftPlanner, RealToComplex};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -353,10 +352,10 @@ fn compute_waveform(samples: &[f32], buckets: usize) -> Vec<(f32, f32)> {
 
 const ANALYSIS_FFT_SIZE: usize = 1024;
 
-fn get_analysis_stft() -> &'static (Arc<dyn Fft<f32>>, Vec<f32>) {
-    static STFT: OnceLock<(Arc<dyn Fft<f32>>, Vec<f32>)> = OnceLock::new();
+fn get_analysis_stft() -> &'static (Arc<dyn RealToComplex<f32>>, Vec<f32>) {
+    static STFT: OnceLock<(Arc<dyn RealToComplex<f32>>, Vec<f32>)> = OnceLock::new();
     STFT.get_or_init(|| {
-        let mut planner = FftPlanner::<f32>::new();
+        let mut planner = RealFftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(ANALYSIS_FFT_SIZE);
         let hann: Vec<f32> = (0..ANALYSIS_FFT_SIZE)
             .map(|i| {
@@ -402,21 +401,23 @@ fn analyze_tempo_and_key(
     let mut flux_combined = Vec::with_capacity(num_frames);
     let mut flux_low = Vec::with_capacity(num_frames);
     let mut chroma = [0.0_f64; 12];
-    let mut buf = vec![Complex32::new(0.0, 0.0); ANALYSIS_FFT_SIZE];
+    let mut in_buf = fft.make_input_vec();
+    let mut out_buf = fft.make_output_vec();
+    let mut fft_scratch = fft.make_scratch_vec();
 
     for f in 0..num_frames {
         let offset = f * hop;
         for i in 0..ANALYSIS_FFT_SIZE {
-            buf[i] = Complex32::new(samples[offset + i] * hann[i], 0.0);
+            in_buf[i] = samples[offset + i] * hann[i];
         }
-        fft.process(&mut buf);
+        let _ = fft.process_with_scratch(&mut in_buf, &mut out_buf, &mut fft_scratch);
 
         let mut f_low = 0.0_f32;
         let mut f_mid = 0.0_f32;
         let mut f_high = 0.0_f32;
 
         for b in 1..high_end {
-            let mag = buf[b].norm();
+            let mag = out_buf[b].norm();
             let log_mag = (1.0 + 10.0 * mag).ln();
             let diff = (log_mag - prev_mag[b]).max(0.0);
             prev_mag[b] = log_mag;
