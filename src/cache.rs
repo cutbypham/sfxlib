@@ -52,7 +52,7 @@ impl Default for AppConfig {
     }
 }
 
-pub const ANALYSIS_VERSION: u32 = 6;
+pub const ANALYSIS_VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CachedSample {

@@ -78,7 +78,8 @@ pub fn analyze_fast(path: &Path) -> Result<AudioAnalysis, String> {
         &mono[..]
     };
 
-    let (bpm, chroma_key) = analyze_tempo_and_key(analysis_slice, sample_rate);
+    let bpm = analyze_tempo(analysis_slice, sample_rate);
+    let chroma_key = estimate_key_from_samples(analysis_slice, sample_rate);
     let note = chroma_key.or_else(|| estimate_note(analysis_slice, sample_rate));
 
     Ok(AudioAnalysis {
@@ -351,6 +352,7 @@ fn compute_waveform(samples: &[f32], buckets: usize) -> Vec<(f32, f32)> {
 }
 
 const ANALYSIS_FFT_SIZE: usize = 1024;
+const KEY_FFT_SIZE: usize = 4096;
 
 fn get_analysis_stft() -> &'static (Arc<dyn RealToComplex<f32>>, Vec<f32>) {
     static STFT: OnceLock<(Arc<dyn RealToComplex<f32>>, Vec<f32>)> = OnceLock::new();
@@ -367,22 +369,32 @@ fn get_analysis_stft() -> &'static (Arc<dyn RealToComplex<f32>>, Vec<f32>) {
     })
 }
 
-/// Combined single-pass STFT analysis:
-/// 1) Multi-band log-compressed spectral flux + half/double-time BPM disambiguation.
-/// 2) 12-bin Chromagram + Krumhansl-Schmuckler key detection for tracks >= 2.0s.
-fn analyze_tempo_and_key(
-    samples: &[f32],
-    sample_rate: u32,
-) -> (Option<f32>, Option<DetectedNote>) {
+fn get_key_stft() -> &'static (Arc<dyn RealToComplex<f32>>, Vec<f32>) {
+    static KEY_STFT: OnceLock<(Arc<dyn RealToComplex<f32>>, Vec<f32>)> = OnceLock::new();
+    KEY_STFT.get_or_init(|| {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(KEY_FFT_SIZE);
+        let hann: Vec<f32> = (0..KEY_FFT_SIZE)
+            .map(|i| {
+                0.5 * (1.0
+                    - (2.0 * std::f32::consts::PI * i as f32 / KEY_FFT_SIZE as f32).cos())
+            })
+            .collect();
+        (fft, hann)
+    })
+}
+
+/// Multi-band log-compressed spectral flux + half/double-time BPM disambiguation.
+fn analyze_tempo(samples: &[f32], sample_rate: u32) -> Option<f32> {
     let duration_secs = samples.len() as f32 / sample_rate as f32;
     if duration_secs < 1.5 || samples.len() < ANALYSIS_FFT_SIZE {
-        return (None, None);
+        return None;
     }
 
     let hop = ((sample_rate as f32) * 0.01).round().max(1.0) as usize;
     let num_frames = (samples.len() - ANALYSIS_FFT_SIZE) / hop + 1;
     if num_frames < 40 {
-        return (None, None);
+        return None;
     }
 
     let (fft, hann) = get_analysis_stft();
@@ -393,14 +405,9 @@ fn analyze_tempo_and_key(
     let mid_end = ((2500.0 / bin_hz).round() as usize).clamp(low_end + 1, half_bins);
     let high_end = ((10000.0 / bin_hz).round() as usize).clamp(mid_end + 1, half_bins);
 
-    // Precompute FFT bin -> pitch class (0..11) for 65 Hz .. 2000 Hz.
-    let key_bin_start = ((65.0 / bin_hz).ceil() as usize).max(1);
-    let key_bin_end = ((2000.0 / bin_hz).floor() as usize).min(half_bins);
-
     let mut prev_mag = vec![0.0_f32; high_end];
     let mut flux_combined = Vec::with_capacity(num_frames);
     let mut flux_low = Vec::with_capacity(num_frames);
-    let mut chroma = [0.0_f64; 12];
     let mut in_buf = fft.make_input_vec();
     let mut out_buf = fft.make_output_vec();
     let mut fft_scratch = fft.make_scratch_vec();
@@ -429,27 +436,113 @@ fn analyze_tempo_and_key(
             } else {
                 f_high += diff;
             }
-
-            if duration_secs >= 2.0 && b >= key_bin_start && b < key_bin_end {
-                let freq = b as f32 * bin_hz;
-                let midi = 69.0 + 12.0 * (freq / 440.0).log2();
-                let pc = (midi.round() as i32).rem_euclid(12) as usize;
-                chroma[pc] += (mag * mag) as f64;
-            }
         }
 
         flux_low.push(f_low);
         flux_combined.push(0.45 * f_low + 0.35 * f_mid + 0.20 * f_high);
     }
 
-    let bpm = estimate_bpm_from_flux(&flux_combined, &flux_low, sample_rate as f32 / hop as f32);
-    let key = if duration_secs >= 2.0 {
-        estimate_key_from_chroma(&chroma)
+    estimate_bpm_from_flux(&flux_combined, &flux_low, sample_rate as f32 / hop as f32)
+}
+
+/// High-resolution chromagram + Krumhansl-Schmuckler key detection for tracks >= 2.0s.
+/// Downsamples to ~11-12 kHz and uses a 4096-pt FFT (~2.7-2.9 Hz/bin) so low-frequency
+/// bins have sub-semitone resolution and don't alias onto a fixed harmonic grid.
+fn estimate_key_from_samples(samples: &[f32], sample_rate: u32) -> Option<DetectedNote> {
+    let duration_secs = samples.len() as f32 / sample_rate as f32;
+    if duration_secs < 2.0 || sample_rate == 0 {
+        return None;
+    }
+
+    // Decimate to ~11-12 kHz so a 4096-pt FFT gives ~2.7-2.9 Hz bin resolution.
+    let decimate = if sample_rate >= 44_100 {
+        4
+    } else if sample_rate >= 22_050 {
+        2
     } else {
-        None
+        1
     };
 
-    (bpm, key)
+    let decimated: Vec<f32> = if decimate > 1 {
+        samples
+            .chunks_exact(decimate)
+            .map(|c| c.iter().sum::<f32>() / decimate as f32)
+            .collect()
+    } else {
+        samples.to_vec()
+    };
+
+    if decimated.len() < KEY_FFT_SIZE {
+        return None;
+    }
+
+    let eff_sr = sample_rate as f32 / decimate as f32;
+    let bin_hz = eff_sr / KEY_FFT_SIZE as f32;
+    let half_bins = KEY_FFT_SIZE / 2;
+    let key_bin_start = ((65.0 / bin_hz).ceil() as usize).max(1);
+    let key_bin_end = ((2000.0 / bin_hz).floor() as usize).min(half_bins);
+    if key_bin_start >= key_bin_end {
+        return None;
+    }
+
+    // Sample up to ~64 evenly-spaced frames across the slice (min hop = KEY_FFT_SIZE / 2).
+    let max_offset = decimated.len() - KEY_FFT_SIZE;
+    let target_frames = 64usize;
+    let hop = (max_offset / target_frames.max(1)).max(KEY_FFT_SIZE / 2);
+
+    let (fft, hann) = get_key_stft();
+    let mut in_buf = fft.make_input_vec();
+    let mut out_buf = fft.make_output_vec();
+    let mut fft_scratch = fft.make_scratch_vec();
+
+    let mut chroma = [0.0_f64; 12];
+    let mut offset = 0;
+    while offset <= max_offset {
+        for i in 0..KEY_FFT_SIZE {
+            in_buf[i] = decimated[offset + i] * hann[i];
+        }
+        let _ = fft.process_with_scratch(&mut in_buf, &mut out_buf, &mut fft_scratch);
+
+        let mut frame_chroma = [0.0_f64; 12];
+        for b in key_bin_start..key_bin_end {
+            let mag = out_buf[b].norm() as f64;
+            if mag <= 1e-4 {
+                continue;
+            }
+            let prev_mag = out_buf[b - 1].norm() as f64;
+            let next_mag = out_buf[b + 1].norm() as f64;
+            if mag < prev_mag || mag < next_mag {
+                continue;
+            }
+
+            // Parabolic interpolation for sub-bin frequency accuracy (eliminates leakage).
+            let denom = prev_mag - 2.0 * mag + next_mag;
+            let delta = if denom.abs() > 1e-9 {
+                (0.5 * (prev_mag - next_mag) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+
+            let freq = (b as f64 + delta) * bin_hz as f64;
+            if freq < 60.0 {
+                continue;
+            }
+            let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+            let pc = (midi.round() as i32).rem_euclid(12) as usize;
+            frame_chroma[pc] += mag;
+        }
+
+        let frame_sum: f64 = frame_chroma.iter().sum();
+        if frame_sum > 1e-6 {
+            for i in 0..12 {
+                chroma[i] += frame_chroma[i] / frame_sum;
+            }
+        }
+
+        offset += hop;
+    }
+
+    estimate_key_from_chroma(&chroma)
 }
 
 fn normalize_onset_envelope(raw: &[f32]) -> Vec<f32> {
@@ -720,5 +813,63 @@ fn freq_to_note(freq: f32) -> DetectedNote {
     DetectedNote {
         name: format!("{}{}", NOTE_NAMES[note_idx], octave),
         cents,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_chord(freqs: &[f32], sample_rate: u32, secs: f32) -> Vec<f32> {
+        let n = (sample_rate as f32 * secs) as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                let sum: f32 = freqs
+                    .iter()
+                    .map(|&f| (2.0 * std::f32::consts::PI * f * t).sin())
+                    .sum();
+                sum / freqs.len().max(1) as f32 * 0.5
+            })
+            .collect()
+    }
+
+    #[test]
+    fn detects_various_keys_at_48khz() {
+        // C major: C3, E3, G3, C4
+        let c_maj = synth_chord(&[130.81, 164.81, 196.00, 261.63], 48_000, 3.0);
+        assert_eq!(
+            estimate_key_from_samples(&c_maj, 48_000).map(|n| n.name),
+            Some("C maj".to_string())
+        );
+
+        // A minor: A2, C3, E3, A3
+        let a_min = synth_chord(&[110.00, 130.81, 164.81, 220.00], 48_000, 3.0);
+        assert_eq!(
+            estimate_key_from_samples(&a_min, 48_000).map(|n| n.name),
+            Some("A min".to_string())
+        );
+
+        // D major: D3, F#3, A3, D4
+        let d_maj = synth_chord(&[146.83, 185.00, 220.00, 293.66], 48_000, 3.0);
+        assert_eq!(
+            estimate_key_from_samples(&d_maj, 48_000).map(|n| n.name),
+            Some("D maj".to_string())
+        );
+
+        // G minor: G2, A#2, D3, G3
+        let g_min = synth_chord(&[98.00, 116.54, 146.83, 196.00], 48_000, 3.0);
+        assert_eq!(
+            estimate_key_from_samples(&g_min, 48_000).map(|n| n.name),
+            Some("G min".to_string())
+        );
+    }
+
+    #[test]
+    fn no_fsharp_bias_on_48khz_pinkish_noise_with_c_bass() {
+        // Strong C2 bass (65.41 Hz) + C3 (130.81 Hz) + G3 (196 Hz) + E4 (329.63 Hz)
+        let samples = synth_chord(&[65.41, 130.81, 196.00, 329.63], 48_000, 3.0);
+        let key = estimate_key_from_samples(&samples, 48_000).map(|n| n.name);
+        assert_eq!(key, Some("C maj".to_string()));
     }
 }
