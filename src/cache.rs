@@ -18,6 +18,8 @@ fn default_true() -> bool {
 pub struct AppConfig {
     #[serde(default)]
     pub libraries: Vec<PathBuf>,
+    #[serde(default)]
+    pub library_counts: HashMap<PathBuf, usize>,
     pub last_library: Option<PathBuf>,
     pub last_folder_filter: Option<String>,
     pub expanded_folders: HashSet<String>,
@@ -39,6 +41,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             libraries: Vec::new(),
+            library_counts: HashMap::new(),
             last_library: None,
             last_folder_filter: None,
             expanded_folders: HashSet::new(),

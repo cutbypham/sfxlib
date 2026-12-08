@@ -17,8 +17,8 @@ use crate::cache::{
 };
 use crate::drag_drop::start_file_drag;
 use crate::library::{
-    entry_has_vocal, filter_samples, FilteredSample, FolderNode, LibraryMessage, LibraryScanner,
-    SampleEntry, VocalFilter,
+    count_audio_files, entry_has_vocal, filter_samples, FilteredSample, FolderNode, LibraryMessage,
+    LibraryScanner, SampleEntry, VocalFilter,
 };
 use crate::updater::{
     check_for_updates, download_update, launch_installer, UpdateInfo, UpdateMessage,
@@ -112,6 +112,7 @@ pub struct SoundBrowserApp {
 
     library_root: Option<PathBuf>,
     libraries: Vec<PathBuf>,
+    library_counts: HashMap<PathBuf, usize>,
     entries: Vec<SampleEntry>,
     folder_tree: Option<FolderNode>,
     analyzed_count: usize,
@@ -158,6 +159,8 @@ pub struct SoundBrowserApp {
     update_tx: crossbeam_channel::Sender<UpdateMessage>,
     update_rx: Receiver<UpdateMessage>,
     update_status: UpdateStatus,
+    lib_count_tx: crossbeam_channel::Sender<(PathBuf, usize)>,
+    lib_count_rx: Receiver<(PathBuf, usize)>,
 }
 
 impl SoundBrowserApp {
@@ -186,6 +189,7 @@ impl SoundBrowserApp {
 
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
         check_for_updates(update_tx.clone(), cc.egui_ctx.clone());
+        let (lib_count_tx, lib_count_rx) = crossbeam_channel::unbounded();
 
         let mut libraries = Vec::new();
         for lib in config.libraries {
@@ -201,6 +205,7 @@ impl SoundBrowserApp {
             active_generation: 0,
             library_root: None,
             libraries,
+            library_counts: config.library_counts,
             entries: Vec::new(),
             folder_tree: None,
             analyzed_count: 0,
@@ -245,12 +250,15 @@ impl SoundBrowserApp {
             update_tx,
             update_rx,
             update_status: UpdateStatus::Checking,
+            lib_count_tx,
+            lib_count_rx,
         };
 
         if let Some(last_lib) = config.last_library.filter(|p| p.is_dir()) {
             app.load_library(last_lib, false);
         }
         app.show_no_library_popup = app.libraries.is_empty();
+        app.refresh_inactive_library_counts();
 
         app
     }
@@ -293,8 +301,25 @@ impl SoundBrowserApp {
         self.save_app_config();
     }
 
+    fn refresh_inactive_library_counts(&self) {
+        for lib in &self.libraries {
+            if self.library_root.as_ref() == Some(lib) || !lib.is_dir() {
+                continue;
+            }
+            let lib = lib.clone();
+            let tx = self.lib_count_tx.clone();
+            let ctx = self.egui_ctx.clone();
+            std::thread::spawn(move || {
+                let count = count_audio_files(&lib);
+                let _ = tx.send((lib, count));
+                ctx.request_repaint();
+            });
+        }
+    }
+
     fn remove_library(&mut self, path: &PathBuf) {
         self.libraries.retain(|p| p != path);
+        self.library_counts.remove(path);
         if self.library_root.as_ref() == Some(path) {
             if let Some(next) = self.libraries.iter().find(|p| p.is_dir()).cloned() {
                 self.load_library(next, true);
@@ -309,6 +334,7 @@ impl SoundBrowserApp {
     fn save_app_config(&self) {
         save_config(&AppConfig {
             libraries: self.libraries.clone(),
+            library_counts: self.library_counts.clone(),
             last_library: self.library_root.clone(),
             last_folder_filter: self.folder_filter.clone(),
             expanded_folders: self.expanded_folders.clone(),
@@ -464,6 +490,14 @@ impl SoundBrowserApp {
 
     fn poll_scanner(&mut self) -> bool {
         let mut changed = false;
+        let mut counts_updated = false;
+        while let Ok((lib_path, count)) = self.lib_count_rx.try_recv() {
+            if self.libraries.contains(&lib_path) {
+                self.library_counts.insert(lib_path, count);
+                counts_updated = true;
+                changed = true;
+            }
+        }
         while let Ok(msg) = self.scanner.rx.try_recv() {
             match msg {
                 LibraryMessage::ScanCompleted {
@@ -472,6 +506,8 @@ impl SoundBrowserApp {
                     entries,
                     folder_tree,
                 } if generation == self.active_generation => {
+                    self.library_counts.insert(root.clone(), entries.len());
+                    counts_updated = true;
                     self.library_root = Some(root);
                     self.analyzed_count = entries.iter().filter(|e| e.analysis.is_some()).count();
                     self.vocal_analyzed_count = entries
@@ -549,6 +585,9 @@ impl SoundBrowserApp {
                 }
                 _ => {}
             }
+        }
+        if counts_updated {
+            self.save_app_config();
         }
         changed
     }
@@ -1592,11 +1631,12 @@ impl SoundBrowserApp {
                                     ui.painter().rect_filled(row_rect, 3.0, fill);
                                 }
 
-                                let count_text = if is_active {
-                                    Some(format!("{} samples", self.entries.len()))
+                                let sample_count = if is_active {
+                                    Some(self.entries.len())
                                 } else {
-                                    None
+                                    self.library_counts.get(lib_path).copied()
                                 };
+                                let count_text = sample_count.map(|c| format!("{c} samples"));
                                 let count_galley = count_text.as_deref().map(|t| {
                                     ui.painter().layout_no_wrap(
                                         t.to_string(),

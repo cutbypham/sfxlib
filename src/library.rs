@@ -422,6 +422,15 @@ impl LibraryScanner {
     }
 }
 
+pub fn count_audio_files(root: &Path) -> usize {
+    WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file() && is_audio_file(e.path()))
+        .count()
+}
+
 fn is_audio_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
