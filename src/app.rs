@@ -1204,21 +1204,32 @@ impl SoundBrowserApp {
                     } else {
                         "▶ Play"
                     };
-                    if ui
-                        .add_sized(Vec2::new(68.0, 20.0), egui::Button::new(play_label))
-                        .clicked()
-                    {
+                    let (play_rect, play_resp) = ui.allocate_exact_size(
+                        Vec2::new(68.0, 20.0),
+                        egui::Sense::click(),
+                    );
+                    if ui.is_rect_visible(play_rect) {
+                        let visuals = ui.style().interact(&play_resp);
+                        ui.painter().rect(
+                            play_rect,
+                            visuals.rounding,
+                            visuals.weak_bg_fill,
+                            visuals.bg_stroke,
+                        );
+                        let galley = ui.painter().layout_no_wrap(
+                            play_label.to_owned(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            visuals.text_color(),
+                        );
+                        let text_pos = play_rect.center() - galley.size() * 0.5;
+                        ui.painter().galley(text_pos, galley, visuals.text_color());
+                    }
+                    if play_resp.clicked() {
                         if self.player.is_playing() || self.player.is_paused() {
                             self.player.toggle_pause();
                         } else if let Some(id) = self.selected_entry_id {
                             self.select_sample(id, true);
                         }
-                    }
-
-                    let mut looping = self.player.is_looping();
-                    if ui.checkbox(&mut looping, "Loop").changed() {
-                        self.player.set_looping(looping);
-                        self.save_app_config();
                     }
 
                     ui.separator();
@@ -1242,6 +1253,11 @@ impl SoundBrowserApp {
                     }
 
                     ui.separator();
+                    let mut looping = self.player.is_looping();
+                    if ui.checkbox(&mut looping, "Loop").changed() {
+                        self.player.set_looping(looping);
+                        self.save_app_config();
+                    }
                     if ui.checkbox(&mut self.auto_play, "AUTO-PLAY").changed() {
                         self.save_app_config();
                     }
