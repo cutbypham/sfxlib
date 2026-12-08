@@ -106,6 +106,7 @@ pub struct SoundBrowserApp {
     scroll_to_folder: bool,
     auto_play: bool,
     auto_switch_resolve: bool,
+    path_col_width: f32,
     move_mode: bool,
     status_error: Option<String>,
 
@@ -177,6 +178,7 @@ impl SoundBrowserApp {
             scroll_to_folder: false,
             auto_play: config.auto_play,
             auto_switch_resolve: config.auto_switch_resolve,
+            path_col_width: config.path_col_width.unwrap_or(360.0).max(220.0),
             move_mode: false,
             status_error,
             favorites: config.favorites,
@@ -223,6 +225,7 @@ impl SoundBrowserApp {
             looping: self.player.is_looping(),
             auto_play: self.auto_play,
             auto_switch_resolve: self.auto_switch_resolve,
+            path_col_width: Some(self.path_col_width),
         });
     }
 
@@ -828,33 +831,37 @@ impl SoundBrowserApp {
         }
         let (down, up, left, right, enter, space) = ctx.input_mut(|i| {
             let mut down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::J);
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::J)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::S);
             let mut up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::K);
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::K)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::W);
             let mut left = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::H);
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::H)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::A);
             let mut right = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::L);
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::L)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::D);
             let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             let space = i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
 
-            // Fallback for IMEs that emit Event::Text without matching Key::J/K/H/L
+            // Fallback for IMEs that emit Event::Text without matching Key::J/K/H/L or W/A/S/D
             i.events.retain(|ev| {
                 if let egui::Event::Text(t) = ev {
                     match t.as_str() {
-                        "j" | "J" => {
+                        "j" | "J" | "s" | "S" => {
                             down = true;
                             return false;
                         }
-                        "k" | "K" => {
+                        "k" | "K" | "w" | "W" => {
                             up = true;
                             return false;
                         }
-                        "h" | "H" => {
+                        "h" | "H" | "a" | "A" => {
                             left = true;
                             return false;
                         }
-                        "l" | "L" => {
+                        "l" | "L" | "d" | "D" => {
                             right = true;
                             return false;
                         }
@@ -1640,6 +1647,7 @@ impl SoundBrowserApp {
 
             // Sample table
             let mut sort_clicked: Option<SortColumn> = None;
+            let mut new_path_col_width: Option<f32> = None;
             let mut row_clicked: Option<usize> = None;
             let mut wave_seek_clicked: Option<(usize, f32)> = None;
             let mut drag_started_sample: Option<(usize, PathBuf, String)> = None;
@@ -1651,11 +1659,7 @@ impl SoundBrowserApp {
 
             let table_scroll = egui::ScrollArea::horizontal().auto_shrink([false, false]);
             table_scroll.show(ui, |ui| {
-                let path_col = if is_searching {
-                    Column::auto().at_least(360.0)
-                } else {
-                    Column::initial(360.0).at_least(220.0)
-                };
+                let path_col = Column::initial(self.path_col_width).at_least(220.0);
                 let mut table = TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
@@ -1663,8 +1667,8 @@ impl SoundBrowserApp {
                     .column(path_col)
                     .column(Column::exact(32.0))
                     .column(Column::initial(70.0).at_least(60.0))
-                    .column(Column::initial(72.0).at_least(55.0))
                     .column(Column::initial(78.0).at_least(60.0))
+                    .column(Column::initial(72.0).at_least(55.0))
                     .column(Column::initial(92.0).at_least(75.0))
                     .column(Column::initial(140.0).at_least(100.0));
 
@@ -1694,6 +1698,13 @@ impl SoundBrowserApp {
                             if header_cell(ui, path_title, self.sort_col == SortColumn::Path, self.sort_asc) {
                                 sort_clicked = Some(SortColumn::Path);
                             }
+                            let w = ui.max_rect().width();
+                            if (w - self.path_col_width).abs() > 1.0
+                                && w >= 220.0
+                                && !ctx.input(|i| i.pointer.primary_down())
+                            {
+                                new_path_col_width = Some(w);
+                            }
                         });
                         header.col(|ui| {
                             if star_header_cell(ui, self.sort_col == SortColumn::Favorite, self.sort_asc) {
@@ -1706,13 +1717,13 @@ impl SoundBrowserApp {
                             }
                         });
                         header.col(|ui| {
-                            if header_cell(ui, "BPM", self.sort_col == SortColumn::Bpm, self.sort_asc) {
-                                sort_clicked = Some(SortColumn::Bpm);
+                            if header_cell(ui, "Note", self.sort_col == SortColumn::Note, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Note);
                             }
                         });
                         header.col(|ui| {
-                            if header_cell(ui, "Note", self.sort_col == SortColumn::Note, self.sort_asc) {
-                                sort_clicked = Some(SortColumn::Note);
+                            if header_cell(ui, "BPM", self.sort_col == SortColumn::Bpm, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Bpm);
                             }
                         });
                         header.col(|ui| {
@@ -1881,8 +1892,9 @@ impl SoundBrowserApp {
                                     row.col(|ui| {
                                         let text = match &entry.analysis {
                                             Some(a) => a
-                                                .bpm
-                                                .map(|b| format!("{:.2}", b))
+                                                .note
+                                                .as_ref()
+                                                .map(|n| n.format_display())
                                                 .unwrap_or_else(|| "-".to_string()),
                                             None if entry.analysis_failed => "-".to_string(),
                                             None => "...".to_string(),
@@ -1892,9 +1904,8 @@ impl SoundBrowserApp {
                                     row.col(|ui| {
                                         let text = match &entry.analysis {
                                             Some(a) => a
-                                                .note
-                                                .as_ref()
-                                                .map(|n| n.format_display())
+                                                .bpm
+                                                .map(|b| format!("{:.2}", b))
                                                 .unwrap_or_else(|| "-".to_string()),
                                             None if entry.analysis_failed => "-".to_string(),
                                             None => "...".to_string(),
@@ -1929,6 +1940,11 @@ impl SoundBrowserApp {
                         });
                     });
             });
+
+            if let Some(w) = new_path_col_width {
+                self.path_col_width = w;
+                self.save_app_config();
+            }
 
             if let Some(folder_rel) = search_folder_toggled {
                 if !self.search_expanded_folders.remove(&folder_rel) {

@@ -1,6 +1,10 @@
 use std::fs::File;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use rustfft::num_complex::Complex32;
+use rustfft::{Fft, FftPlanner};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -31,6 +35,9 @@ pub struct DetectedNote {
 
 impl DetectedNote {
     pub fn format_display(&self) -> String {
+        if self.name.contains(' ') {
+            return self.name.clone();
+        }
         if self.cents >= 0 {
             format!("{} +{}", self.name, self.cents)
         } else {
@@ -63,15 +70,17 @@ pub fn analyze_fast(path: &Path) -> Result<AudioAnalysis, String> {
 
     let waveform = compute_waveform(&mono, WAVEFORM_BUCKETS);
 
-    let max_analysis_samples = (sample_rate as usize).saturating_mul(20);
+    // Use up to 30s from the middle of longer tracks to skip quiet intros.
+    let max_analysis_samples = (sample_rate as usize).saturating_mul(30);
     let analysis_slice = if mono.len() > max_analysis_samples {
-        &mono[..max_analysis_samples]
+        let start = (mono.len() - max_analysis_samples) / 2;
+        &mono[start..start + max_analysis_samples]
     } else {
         &mono[..]
     };
 
-    let bpm = estimate_bpm(analysis_slice, sample_rate);
-    let note = estimate_note(analysis_slice, sample_rate);
+    let (bpm, chroma_key) = analyze_tempo_and_key(analysis_slice, sample_rate);
+    let note = chroma_key.or_else(|| estimate_note(analysis_slice, sample_rate));
 
     Ok(AudioAnalysis {
         duration,
@@ -342,42 +351,141 @@ fn compute_waveform(samples: &[f32], buckets: usize) -> Vec<(f32, f32)> {
     peaks
 }
 
-/// Estimate tempo in BPM using onset-energy envelope + autocorrelation.
-fn estimate_bpm(samples: &[f32], sample_rate: u32) -> Option<f32> {
+const ANALYSIS_FFT_SIZE: usize = 1024;
+
+fn get_analysis_stft() -> &'static (Arc<dyn Fft<f32>>, Vec<f32>) {
+    static STFT: OnceLock<(Arc<dyn Fft<f32>>, Vec<f32>)> = OnceLock::new();
+    STFT.get_or_init(|| {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(ANALYSIS_FFT_SIZE);
+        let hann: Vec<f32> = (0..ANALYSIS_FFT_SIZE)
+            .map(|i| {
+                0.5 * (1.0
+                    - (2.0 * std::f32::consts::PI * i as f32 / ANALYSIS_FFT_SIZE as f32).cos())
+            })
+            .collect();
+        (fft, hann)
+    })
+}
+
+/// Combined single-pass STFT analysis:
+/// 1) Multi-band log-compressed spectral flux + half/double-time BPM disambiguation.
+/// 2) 12-bin Chromagram + Krumhansl-Schmuckler key detection for tracks >= 2.0s.
+fn analyze_tempo_and_key(
+    samples: &[f32],
+    sample_rate: u32,
+) -> (Option<f32>, Option<DetectedNote>) {
     let duration_secs = samples.len() as f32 / sample_rate as f32;
-    // Skip very short one-shots where BPM is not meaningful.
-    if duration_secs < 1.5 {
-        return None;
+    if duration_secs < 1.5 || samples.len() < ANALYSIS_FFT_SIZE {
+        return (None, None);
     }
 
-    // 10 ms hop size for onset energy envelope (~100 Hz envelope rate).
-    let hop = ((sample_rate as f32) * 0.01).round() as usize;
-    if hop == 0 || samples.len() < hop * 40 {
-        return None;
+    let hop = ((sample_rate as f32) * 0.01).round().max(1.0) as usize;
+    let num_frames = (samples.len() - ANALYSIS_FFT_SIZE) / hop + 1;
+    if num_frames < 40 {
+        return (None, None);
     }
 
-    let env_rate = sample_rate as f32 / hop as f32;
-    let mut energies = Vec::with_capacity(samples.len() / hop);
-    for chunk in samples.chunks_exact(hop) {
-        let rms = (chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32).sqrt();
-        energies.push(rms);
+    let (fft, hann) = get_analysis_stft();
+    let half_bins = ANALYSIS_FFT_SIZE / 2;
+    let bin_hz = sample_rate as f32 / ANALYSIS_FFT_SIZE as f32;
+
+    let low_end = ((220.0 / bin_hz).round() as usize).clamp(2, half_bins);
+    let mid_end = ((2500.0 / bin_hz).round() as usize).clamp(low_end + 1, half_bins);
+    let high_end = ((10000.0 / bin_hz).round() as usize).clamp(mid_end + 1, half_bins);
+
+    // Precompute FFT bin -> pitch class (0..11) for 65 Hz .. 2000 Hz.
+    let key_bin_start = ((65.0 / bin_hz).ceil() as usize).max(1);
+    let key_bin_end = ((2000.0 / bin_hz).floor() as usize).min(half_bins);
+
+    let mut prev_mag = vec![0.0_f32; high_end];
+    let mut flux_combined = Vec::with_capacity(num_frames);
+    let mut flux_low = Vec::with_capacity(num_frames);
+    let mut chroma = [0.0_f64; 12];
+    let mut buf = vec![Complex32::new(0.0, 0.0); ANALYSIS_FFT_SIZE];
+
+    for f in 0..num_frames {
+        let offset = f * hop;
+        for i in 0..ANALYSIS_FFT_SIZE {
+            buf[i] = Complex32::new(samples[offset + i] * hann[i], 0.0);
+        }
+        fft.process(&mut buf);
+
+        let mut f_low = 0.0_f32;
+        let mut f_mid = 0.0_f32;
+        let mut f_high = 0.0_f32;
+
+        for b in 1..high_end {
+            let mag = buf[b].norm();
+            let log_mag = (1.0 + 10.0 * mag).ln();
+            let diff = (log_mag - prev_mag[b]).max(0.0);
+            prev_mag[b] = log_mag;
+
+            if b < low_end {
+                f_low += diff;
+            } else if b < mid_end {
+                f_mid += diff;
+            } else {
+                f_high += diff;
+            }
+
+            if duration_secs >= 2.0 && b >= key_bin_start && b < key_bin_end {
+                let freq = b as f32 * bin_hz;
+                let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+                let pc = (midi.round() as i32).rem_euclid(12) as usize;
+                chroma[pc] += (mag * mag) as f64;
+            }
+        }
+
+        flux_low.push(f_low);
+        flux_combined.push(0.45 * f_low + 0.35 * f_mid + 0.20 * f_high);
     }
 
-    // Half-wave rectified first-order difference gives onset strength.
-    let mut onsets = Vec::with_capacity(energies.len());
-    onsets.push(0.0);
-    for i in 1..energies.len() {
-        onsets.push((energies[i] - energies[i - 1]).max(0.0));
-    }
+    let bpm = estimate_bpm_from_flux(&flux_combined, &flux_low, sample_rate as f32 / hop as f32);
+    let key = if duration_secs >= 2.0 {
+        estimate_key_from_chroma(&chroma)
+    } else {
+        None
+    };
 
-    // Remove mean to improve autocorrelation contrast.
-    let mean = onsets.iter().sum::<f32>() / onsets.len() as f32;
-    for v in &mut onsets {
+    (bpm, key)
+}
+
+fn normalize_onset_envelope(raw: &[f32]) -> Vec<f32> {
+    let n = raw.len();
+    let mut out = vec![0.0_f32; n];
+    // Subtract local 7-frame moving average to sharpen transient peaks.
+    for i in 0..n {
+        let start = i.saturating_sub(3);
+        let end = (i + 4).min(n);
+        let local_mean: f32 = raw[start..end].iter().sum::<f32>() / (end - start) as f32;
+        out[i] = (raw[i] - local_mean).max(0.0);
+    }
+    let mean = out.iter().sum::<f32>() / n.max(1) as f32;
+    for v in &mut out {
         *v -= mean;
     }
+    out
+}
 
-    let min_bpm = 65.0_f32;
-    let max_bpm = 185.0_f32;
+fn autocorr_at_lag(env: &[f32], lag: usize) -> f32 {
+    if lag == 0 || lag >= env.len() {
+        return 0.0;
+    }
+    let count = env.len() - lag;
+    let mut sum = 0.0_f32;
+    for i in 0..count {
+        sum += env[i] * env[i + lag];
+    }
+    sum / count as f32
+}
+
+fn estimate_bpm_from_flux(flux_all: &[f32], flux_low: &[f32], env_rate: f32) -> Option<f32> {
+    let onsets = normalize_onset_envelope(flux_all);
+    let low_onsets = normalize_onset_envelope(flux_low);
+
+    let min_bpm = 60.0_f32;
+    let max_bpm = 190.0_f32;
     let min_lag = ((60.0 / max_bpm) * env_rate).floor() as usize;
     let max_lag = ((60.0 / min_bpm) * env_rate).ceil() as usize;
 
@@ -385,24 +493,19 @@ fn estimate_bpm(samples: &[f32], sample_rate: u32) -> Option<f32> {
         return None;
     }
 
+    let mut scores = vec![0.0_f32; max_lag + 1];
     let mut best_lag = 0;
     let mut best_score = f32::NEG_INFINITY;
 
     for lag in min_lag..=max_lag {
-        let mut corr = 0.0_f32;
-        let count = onsets.len() - lag;
-        for i in 0..count {
-            corr += onsets[i] * onsets[i + lag];
-        }
-        corr /= count as f32;
-
-        // Gentle perceptual weighting centered around ~120 BPM to reduce octave errors.
+        let corr = autocorr_at_lag(&onsets, lag);
+        let low_corr = autocorr_at_lag(&low_onsets, lag).max(0.0);
         let bpm = (60.0 * env_rate) / lag as f32;
-        let octave_bias = (-((bpm - 120.0) / 55.0).powi(2)).exp();
-        let weighted = corr * (0.7 + 0.3 * octave_bias);
-
-        if weighted > best_score {
-            best_score = weighted;
+        let octave_bias = (-((bpm - 122.0) / 52.0).powi(2)).exp();
+        let combined = (corr + 0.35 * low_corr) * (0.72 + 0.28 * octave_bias);
+        scores[lag] = combined;
+        if combined > best_score {
+            best_score = combined;
             best_lag = lag;
         }
     }
@@ -411,10 +514,95 @@ fn estimate_bpm(samples: &[f32], sample_rate: u32) -> Option<f32> {
         return None;
     }
 
-    let raw_bpm = (60.0 * env_rate) / best_lag as f32;
-    // Round to nearest 0.5 BPM for clean display.
+    // Half-time / double-time disambiguation: check lag*2 and lag/2.
+    let mut chosen_lag = best_lag;
+    let best_bpm = (60.0 * env_rate) / best_lag as f32;
+
+    let half_bpm_lag = best_lag * 2;
+    if half_bpm_lag <= max_lag && best_bpm > 135.0 {
+        let half_low = autocorr_at_lag(&low_onsets, half_bpm_lag);
+        let cur_low = autocorr_at_lag(&low_onsets, best_lag);
+        if scores[half_bpm_lag] > best_score * 0.82 && half_low > cur_low * 1.15 {
+            chosen_lag = half_bpm_lag;
+        }
+    }
+
+    let double_bpm_lag = best_lag / 2;
+    if double_bpm_lag >= min_lag && best_bpm < 82.0 {
+        if scores[double_bpm_lag] > best_score * 0.88 {
+            chosen_lag = double_bpm_lag;
+        }
+    }
+
+    let raw_bpm = (60.0 * env_rate) / chosen_lag as f32;
     let rounded = (raw_bpm * 2.0).round() / 2.0;
     Some(rounded)
+}
+
+/// Krumhansl-Schmuckler key detection from a 12-bin chromagram.
+fn estimate_key_from_chroma(chroma: &[f64; 12]) -> Option<DetectedNote> {
+    const NOTE_NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    const MAJOR_PROFILE: [f64; 12] = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ];
+    const MINOR_PROFILE: [f64; 12] = [
+        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+    ];
+
+    let total: f64 = chroma.iter().sum();
+    if total <= 1e-6 {
+        return None;
+    }
+
+    let c_mean = total / 12.0;
+    let c_var: f64 = chroma.iter().map(|&v| (v - c_mean).powi(2)).sum();
+    if c_var <= 1e-9 {
+        return None;
+    }
+    let c_std = c_var.sqrt();
+
+    let correlate = |profile: &[f64; 12], root: usize| -> f64 {
+        let p_mean = profile.iter().sum::<f64>() / 12.0;
+        let p_std = profile
+            .iter()
+            .map(|&v| (v - p_mean).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let mut num = 0.0_f64;
+        for i in 0..12 {
+            let c_val = chroma[(root + i) % 12] - c_mean;
+            let p_val = profile[i] - p_mean;
+            num += c_val * p_val;
+        }
+        num / (c_std * p_std).max(1e-9)
+    };
+
+    let mut best_corr = f64::NEG_INFINITY;
+    let mut best_name = String::new();
+
+    for root in 0..12 {
+        let maj = correlate(&MAJOR_PROFILE, root);
+        if maj > best_corr {
+            best_corr = maj;
+            best_name = format!("{} maj", NOTE_NAMES[root]);
+        }
+        let min = correlate(&MINOR_PROFILE, root);
+        if min > best_corr {
+            best_corr = min;
+            best_name = format!("{} min", NOTE_NAMES[root]);
+        }
+    }
+
+    if best_corr > 0.35 {
+        Some(DetectedNote {
+            name: best_name,
+            cents: 0,
+        })
+    } else {
+        None
+    }
 }
 
 /// Estimate the dominant musical note using a YIN-style difference function

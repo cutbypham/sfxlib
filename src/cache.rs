@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub auto_play: bool,
     #[serde(default = "default_true")]
     pub auto_switch_resolve: bool,
+    pub path_col_width: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -41,11 +42,12 @@ impl Default for AppConfig {
             looping: false,
             auto_play: true,
             auto_switch_resolve: true,
+            path_col_width: None,
         }
     }
 }
 
-pub const ANALYSIS_VERSION: u32 = 5;
+pub const ANALYSIS_VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CachedSample {
