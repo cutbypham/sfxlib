@@ -52,6 +52,33 @@ enum SortColumn {
     Modified,
 }
 
+impl SortColumn {
+    fn as_str(&self) -> &'static str {
+        match self {
+            SortColumn::Favorite => "Favorite",
+            SortColumn::Path => "Path",
+            SortColumn::Bpm => "Bpm",
+            SortColumn::Note => "Note",
+            SortColumn::Length => "Length",
+            SortColumn::Vocal => "Vocal",
+            SortColumn::Modified => "Modified",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "Favorite" => Some(SortColumn::Favorite),
+            "Path" => Some(SortColumn::Path),
+            "Bpm" => Some(SortColumn::Bpm),
+            "Note" => Some(SortColumn::Note),
+            "Length" => Some(SortColumn::Length),
+            "Vocal" => Some(SortColumn::Vocal),
+            "Modified" => Some(SortColumn::Modified),
+            _ => None,
+        }
+    }
+}
+
 enum DisplayRow {
     FolderGroup {
         folder_rel: String,
@@ -170,8 +197,12 @@ impl SoundBrowserApp {
             display_rows: Vec::new(),
             display_rows_dirty: false,
             selected_entry_id: None,
-            sort_col: SortColumn::Path,
-            sort_asc: true,
+            sort_col: config
+                .sort_col
+                .as_deref()
+                .and_then(SortColumn::from_str)
+                .unwrap_or(SortColumn::Path),
+            sort_asc: config.sort_asc.unwrap_or(true),
             user_sorted: false,
             active_pane: ActivePane::Samples,
             scroll_to_selected: false,
@@ -226,6 +257,8 @@ impl SoundBrowserApp {
             auto_play: self.auto_play,
             auto_switch_resolve: self.auto_switch_resolve,
             path_col_width: Some(self.path_col_width),
+            sort_col: Some(self.sort_col.as_str().to_string()),
+            sort_asc: Some(self.sort_asc),
         });
     }
 
@@ -1695,7 +1728,13 @@ impl SoundBrowserApp {
                             } else {
                                 "Path"
                             };
-                            if header_cell(ui, path_title, self.sort_col == SortColumn::Path, self.sort_asc) {
+                            if header_cell(
+                                ui,
+                                path_title,
+                                !is_searching && self.sort_col == SortColumn::Path,
+                                self.sort_asc,
+                            ) && !is_searching
+                            {
                                 sort_clicked = Some(SortColumn::Path);
                             }
                             let w = ui.max_rect().width();
@@ -1960,6 +1999,7 @@ impl SoundBrowserApp {
                 }
                 self.user_sorted = true;
                 self.sort_filtered();
+                self.save_app_config();
             }
 
             if let Some(key) = fav_toggled_path {

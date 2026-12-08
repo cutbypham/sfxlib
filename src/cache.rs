@@ -28,6 +28,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_switch_resolve: bool,
     pub path_col_width: Option<f32>,
+    pub sort_col: Option<String>,
+    pub sort_asc: Option<bool>,
 }
 
 impl Default for AppConfig {
@@ -43,6 +45,8 @@ impl Default for AppConfig {
             auto_play: true,
             auto_switch_resolve: true,
             path_col_width: None,
+            sort_col: None,
+            sort_asc: None,
         }
     }
 }
