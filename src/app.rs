@@ -1544,7 +1544,7 @@ impl SoundBrowserApp {
                 }
             });
         if self.active_pane == ActivePane::Folders {
-            draw_active_pane_border(ctx, panel_resp.response.rect);
+            draw_active_pane_border(ctx, panel_resp.response.layer_id, panel_resp.response.rect);
         }
     }
 
@@ -2118,16 +2118,13 @@ impl SoundBrowserApp {
             }
         });
         if self.active_pane == ActivePane::Samples {
-            draw_active_pane_border(ctx, panel_resp.response.rect);
+            draw_active_pane_border(ctx, panel_resp.response.layer_id, panel_resp.response.rect);
         }
     }
 }
 
-fn draw_active_pane_border(ctx: &egui::Context, rect: egui::Rect) {
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Middle,
-        egui::Id::new("active_pane_border"),
-    ));
+fn draw_active_pane_border(ctx: &egui::Context, layer_id: egui::LayerId, rect: egui::Rect) {
+    let painter = ctx.layer_painter(layer_id);
     let border_rect = rect.shrink(1.0);
     // Subtle outer glow + crisp 0.5x red edge/corner border
     painter.rect_stroke(
@@ -2192,33 +2189,37 @@ impl eframe::App for SoundBrowserApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    egui::Grid::new("shortcuts_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 6.0])
-                        .striped(true)
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
                         .show(ui, |ui| {
-                            let rows = [
-                                ("Tab / Shift+Tab", "Switch focus between FOLDERS and Path list"),
-                                ("Up / Down, K / J, W / S", "Navigate tracks or folders"),
-                                ("Left / Right, H / L, A / D", "Seek ±5s (Path) or collapse/expand (FOLDERS)"),
-                                ("Space", "Play / Pause"),
-                                ("Enter", "Play selected track or toggle folder"),
-                                ("Ctrl+F", "Focus global fuzzy search (clears filters)"),
-                                ("M / Esc", "Toggle / exit Move Mode"),
-                                ("Ctrl + Drag", "Drag track to a folder to move it"),
-                                ("Ctrl+Z", "Undo last folder move"),
-                                ("F5", "Refresh library"),
-                            ];
-                            for (key, desc) in rows {
-                                ui.label(
-                                    RichText::new(key)
-                                        .strong()
-                                        .monospace()
-                                        .color(Color32::from_rgb(130, 225, 165)),
-                                );
-                                ui.label(desc);
-                                ui.end_row();
-                            }
+                            egui::Grid::new("shortcuts_grid")
+                                .num_columns(2)
+                                .spacing([18.0, 6.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    let rows = [
+                                        ("Tab / Shift+Tab", "Switch focus between FOLDERS and Path list"),
+                                        ("Up / Down, K / J, W / S", "Navigate tracks or folders"),
+                                        ("Left / Right, H / L, A / D", "Seek ±5s (Path) or collapse/expand (FOLDERS)"),
+                                        ("Space", "Play / Pause"),
+                                        ("Enter", "Play selected track or toggle folder"),
+                                        ("Ctrl+F", "Focus global fuzzy search (clears filters)"),
+                                        ("M / Esc", "Toggle / exit Move Mode"),
+                                        ("Ctrl + Drag", "Drag track to a folder to move it"),
+                                        ("Ctrl+Z", "Undo last folder move"),
+                                        ("F5", "Refresh library"),
+                                    ];
+                                    for (key, desc) in rows {
+                                        ui.label(
+                                            RichText::new(key)
+                                                .strong()
+                                                .monospace()
+                                                .color(Color32::from_rgb(130, 225, 165)),
+                                        );
+                                        ui.label(desc);
+                                        ui.end_row();
+                                    }
+                                });
                         });
                 });
             self.show_shortcuts = open;
