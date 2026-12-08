@@ -1197,25 +1197,8 @@ impl SoundBrowserApp {
             .exact_height(152.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                // Transport & library bar
+                // Transport bar
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("📂 Add Library...")
-                        .on_hover_text("Add a sound library folder")
-                        .clicked()
-                    {
-                        self.add_library_dialog();
-                    }
-                    if ui
-                        .button("Refresh")
-                        .on_hover_text("Rescan library for new files (F5)")
-                        .clicked()
-                    {
-                        self.rescan_current_library();
-                    }
-
-                    ui.separator();
-
                     let play_label = if self.player.is_playing() {
                         "⏸ Pause"
                     } else {
