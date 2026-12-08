@@ -1258,11 +1258,11 @@ impl SoundBrowserApp {
                         self.player.set_looping(looping);
                         self.save_app_config();
                     }
-                    if ui.checkbox(&mut self.auto_play, "AUTO-PLAY").changed() {
+                    if ui.checkbox(&mut self.auto_play, "Auto-Play").changed() {
                         self.save_app_config();
                     }
                     if ui
-                        .checkbox(&mut self.auto_switch_resolve, "Auto-Switch Resolve")
+                        .checkbox(&mut self.auto_switch_resolve, "Focus Resolve on Drag")
                         .on_hover_text("Automatically bring DaVinci Resolve to the front when dragging a file (hold Ctrl + drag to move between folders)")
                         .changed()
                     {
