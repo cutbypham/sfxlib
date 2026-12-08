@@ -1,6 +1,8 @@
 # sfxlib
 
 > *Find the sound. Drop the sound. Move on.*
+>
+> **Windows only, because I use Windows.**
 
 A fast, offline Windows sound & sample library browser built with Rust (`eframe`/`egui`, `rodio`, `symphonia`, `nucleo-matcher`, and `ort`).
 
