@@ -69,7 +69,11 @@ enum UpdateStatus {
     Checking,
     UpToDate,
     Available(UpdateInfo),
-    Downloading(String),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
     Error(String),
 }
 
@@ -322,6 +326,17 @@ impl SoundBrowserApp {
                 }
                 UpdateMessage::CheckResult(Err(err)) => {
                     self.update_status = UpdateStatus::Error(err);
+                }
+                UpdateMessage::DownloadProgress { downloaded, total } => {
+                    if let UpdateStatus::Downloading {
+                        downloaded: d,
+                        total: t,
+                        ..
+                    } = &mut self.update_status
+                    {
+                        *d = downloaded;
+                        *t = total;
+                    }
                 }
                 UpdateMessage::ReadyToInstall(Ok(installer_path)) => {
                     match launch_installer(&installer_path) {
@@ -1037,6 +1052,14 @@ impl SoundBrowserApp {
                         let mut trigger_download: Option<(String, String)> = None;
                         let mut open_url: Option<String> = None;
 
+                        if ui
+                            .button(RichText::new("GitHub").small().color(Color32::from_gray(175)))
+                            .on_hover_text("Open sfxlib on GitHub (README, shortcuts & releases)")
+                            .clicked()
+                        {
+                            open_url = Some("https://github.com/cutbypham/sfxlib".to_string());
+                        }
+
                         match &self.update_status {
                             UpdateStatus::Available(info) => {
                                 let btn = egui::Button::new(
@@ -1059,9 +1082,26 @@ impl SoundBrowserApp {
                                     }
                                 }
                             }
-                            UpdateStatus::Downloading(ver) => {
+                            UpdateStatus::Downloading {
+                                version,
+                                downloaded,
+                                total,
+                            } => {
+                                let label = match total {
+                                    Some(t) if *t > 0 => format!(
+                                        "Updating v{} ({:.0}/{:.0} MB)...",
+                                        version,
+                                        *downloaded as f64 / 1_048_576.0,
+                                        *t as f64 / 1_048_576.0
+                                    ),
+                                    _ => format!(
+                                        "Updating v{} ({:.0} MB)...",
+                                        version,
+                                        *downloaded as f64 / 1_048_576.0
+                                    ),
+                                };
                                 ui.label(
-                                    RichText::new(format!("Updating v{}...", ver))
+                                    RichText::new(label)
                                         .small()
                                         .color(Color32::from_rgb(150, 230, 175)),
                                 );
@@ -1105,7 +1145,11 @@ impl SoundBrowserApp {
                             self.update_status = UpdateStatus::Checking;
                             check_for_updates(self.update_tx.clone(), ctx.clone());
                         } else if let Some((url, ver)) = trigger_download {
-                            self.update_status = UpdateStatus::Downloading(ver.clone());
+                            self.update_status = UpdateStatus::Downloading {
+                                version: ver.clone(),
+                                downloaded: 0,
+                                total: None,
+                            };
                             download_update(url, ver, self.update_tx.clone(), ctx.clone());
                         } else if let Some(url) = open_url {
                             ctx.open_url(egui::OpenUrl::new_tab(&url));
@@ -1617,10 +1661,10 @@ impl SoundBrowserApp {
                     .sense(Sense::click_and_drag())
                     .column(path_col)
                     .column(Column::exact(32.0))
+                    .column(Column::initial(70.0).at_least(60.0))
                     .column(Column::initial(72.0).at_least(55.0))
                     .column(Column::initial(78.0).at_least(60.0))
                     .column(Column::initial(92.0).at_least(75.0))
-                    .column(Column::initial(70.0).at_least(60.0))
                     .column(Column::initial(140.0).at_least(100.0));
 
                 if self.scroll_to_selected {
@@ -1656,6 +1700,11 @@ impl SoundBrowserApp {
                             }
                         });
                         header.col(|ui| {
+                            if header_cell(ui, "Type", self.sort_col == SortColumn::Vocal, self.sort_asc) {
+                                sort_clicked = Some(SortColumn::Vocal);
+                            }
+                        });
+                        header.col(|ui| {
                             if header_cell(ui, "BPM", self.sort_col == SortColumn::Bpm, self.sort_asc) {
                                 sort_clicked = Some(SortColumn::Bpm);
                             }
@@ -1668,11 +1717,6 @@ impl SoundBrowserApp {
                         header.col(|ui| {
                             if header_cell(ui, "Length", self.sort_col == SortColumn::Length, self.sort_asc) {
                                 sort_clicked = Some(SortColumn::Length);
-                            }
-                        });
-                        header.col(|ui| {
-                            if header_cell(ui, "Type", self.sort_col == SortColumn::Vocal, self.sort_asc) {
-                                sort_clicked = Some(SortColumn::Vocal);
                             }
                         });
                         header.col(|ui| {
@@ -1780,6 +1824,15 @@ impl SoundBrowserApp {
                                         }
                                     });
                                     row.col(|ui| {
+                                        if let Some(is_vocal) = vocal_state {
+                                            if vocal_badge_cell(ui, is_vocal) {
+                                                vocal_toggled = Some((path_key, is_vocal));
+                                            }
+                                        } else {
+                                            ui.label("...");
+                                        }
+                                    });
+                                    row.col(|ui| {
                                         let text = match &entry.analysis {
                                             Some(a) => a
                                                 .bpm
@@ -1809,15 +1862,6 @@ impl SoundBrowserApp {
                                             None => "...".to_string(),
                                         };
                                         ui.label(text);
-                                    });
-                                    row.col(|ui| {
-                                        if let Some(is_vocal) = vocal_state {
-                                            if vocal_badge_cell(ui, is_vocal) {
-                                                vocal_toggled = Some((path_key, is_vocal));
-                                            }
-                                        } else {
-                                            ui.label("...");
-                                        }
                                     });
                                     row.col(|ui| {
                                         ui.label(&entry.modified_display);

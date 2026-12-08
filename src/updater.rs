@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -21,6 +21,7 @@ pub struct UpdateInfo {
 
 pub enum UpdateMessage {
     CheckResult(Result<Option<UpdateInfo>, String>),
+    DownloadProgress { downloaded: u64, total: Option<u64> },
     ReadyToInstall(Result<PathBuf, String>),
 }
 
@@ -48,7 +49,7 @@ pub fn check_for_updates(tx: Sender<UpdateMessage>, ctx: egui::Context) {
 
 pub fn download_update(url: String, version: String, tx: Sender<UpdateMessage>, ctx: egui::Context) {
     thread::spawn(move || {
-        let res = download_installer(&url, &version);
+        let res = download_installer(&url, &version, &tx, &ctx);
         let _ = tx.send(UpdateMessage::ReadyToInstall(res));
         ctx.request_repaint();
     });
@@ -92,7 +93,12 @@ fn fetch_latest_release() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-fn download_installer(url: &str, version: &str) -> Result<PathBuf, String> {
+fn download_installer(
+    url: &str,
+    version: &str,
+    tx: &Sender<UpdateMessage>,
+    ctx: &egui::Context,
+) -> Result<PathBuf, String> {
     let ua = format!("sfxlib/{}", CURRENT_VERSION);
     let resp = ureq::get(url)
         .set("User-Agent", &ua)
@@ -100,12 +106,38 @@ fn download_installer(url: &str, version: &str) -> Result<PathBuf, String> {
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
 
+    let total = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok());
+
     let dest = std::env::temp_dir().join(format!("sfxlib-v{}-windows-x64-setup.exe", version));
     let mut reader = resp.into_reader();
     let mut file =
         File::create(&dest).map_err(|e| format!("Failed to create installer file: {e}"))?;
-    io::copy(&mut reader, &mut file)
-        .map_err(|e| format!("Failed to write installer file: {e}"))?;
+
+    let mut buf = [0u8; 65_536];
+    let mut downloaded: u64 = 0;
+    let mut last_reported: u64 = 0;
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read installer stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("Failed to write installer file: {e}"))?;
+        downloaded += n as u64;
+        if downloaded - last_reported >= 262_144 {
+            last_reported = downloaded;
+            let _ = tx.send(UpdateMessage::DownloadProgress { downloaded, total });
+            ctx.request_repaint();
+        }
+    }
+
+    let _ = tx.send(UpdateMessage::DownloadProgress { downloaded, total });
+    ctx.request_repaint();
 
     Ok(dest)
 }

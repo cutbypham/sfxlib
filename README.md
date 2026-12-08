@@ -15,6 +15,7 @@ A fast, offline Windows sound & sample library browser built with Rust (`eframe`
 - **Fast Background Analysis + Local ONNX Vocal Detection**:
   - Waveforms, BPM, musical Note, and Length (`MM:SS.mmm`) scan first for instant browsing.
   - Local `UVR_MDXNET_Main.onnx` model classifies **`Vocal`** vs **`Inst`** in the background (CPU-only, no GPU required).
+  - *Heads up: on the first scan of a big library, it will happily eat your CPU for a bit. Everything gets cached to disk afterwards, so it only hurts once.*
 - **DaVinci Resolve Drag-and-Drop**:
   - Drag any track (or the waveform itself) to import straight into DaVinci Resolve (with optional **`Auto-Switch Resolve`**).
   - Hold **`Ctrl`** + drag (or press **`m`** for Vim-like Move Mode) to move tracks between folders with **`Undo (Ctrl+Z)`**.
