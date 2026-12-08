@@ -6,7 +6,7 @@
 >
 > *Heads up: on the first scan of a big library, it will happily eat your CPU/GPU for a bit while analyzing waveforms, BPM/key & running local ONNX vocal detection. Everything gets cached to disk afterwards, so it only hurts once.*
 
-An ultra-lightweight, fast, offline Windows sound & sample library browser built with Rust (`eframe`/`egui`, `rodio`, `symphonia`, `nucleo-matcher`, and `ort`).
+An ultra-lightweight, blazing-fast, offline Windows sound & sample library browser built with Rust (`eframe`/`egui`, `rodio`, `symphonia`, `nucleo-matcher`, and `ort`).
 
 ![sfxlib demo](assets/demo.jpg)
 
