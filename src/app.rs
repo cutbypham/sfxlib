@@ -178,12 +178,7 @@ impl SoundBrowserApp {
         visuals.faint_bg_color = Color32::from_rgb(37, 37, 40);
         visuals.selection.bg_fill = Color32::from_rgb(31, 90, 143);
         cc.egui_ctx.set_visuals(visuals);
-        cc.egui_ctx.style_mut(|s| {
-            s.interaction.selectable_labels = false;
-            for font_id in s.text_styles.values_mut() {
-                font_id.size *= 1.25;
-            }
-        });
+        cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
 
         let mut player = AudioPlayer::new();
         let status_error = player.init_error().map(ToString::to_string);
@@ -1210,7 +1205,7 @@ impl SoundBrowserApp {
                         "▶ Play"
                     };
                     if ui
-                        .add_sized(Vec2::new(78.0, 24.0), egui::Button::new(play_label))
+                        .add_sized(Vec2::new(68.0, 20.0), egui::Button::new(play_label))
                         .clicked()
                     {
                         if self.player.is_playing() || self.player.is_paused() {
@@ -1660,7 +1655,7 @@ impl SoundBrowserApp {
                             let spacing_x = ui.spacing().item_spacing.x;
                             let row_w = (ui.available_width() - remove_btn_w - spacing_x).max(60.0);
                             let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(row_w, 26.0),
+                                Vec2::new(row_w, 22.0),
                                 egui::Sense::click(),
                             );
 
@@ -1685,7 +1680,7 @@ impl SoundBrowserApp {
                                 let count_galley = count_text.as_deref().map(|t| {
                                     ui.painter().layout_no_wrap(
                                         t.to_string(),
-                                        egui::FontId::proportional(13.0),
+                                        egui::FontId::proportional(11.0),
                                         if selected {
                                             Color32::from_gray(225)
                                         } else {
@@ -1708,7 +1703,7 @@ impl SoundBrowserApp {
                                 let label_max_w = (row_rect.width() - 12.0 - count_w).max(20.0);
                                 let label_galley = ui.painter().layout(
                                     label_text.clone(),
-                                    egui::FontId::proportional(15.5),
+                                    egui::FontId::proportional(13.0),
                                     text_color,
                                     label_max_w,
                                 );
@@ -2110,7 +2105,7 @@ impl SoundBrowserApp {
                         });
                     })
                     .body(|body| {
-                        body.rows(26.0, self.display_rows.len(), |mut row| {
+                        body.rows(22.0, self.display_rows.len(), |mut row| {
                             match &self.display_rows[row.index()] {
                                 DisplayRow::FolderGroup {
                                     folder_rel,
