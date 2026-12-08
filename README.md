@@ -4,18 +4,19 @@
 >
 > **Windows only, because I use Windows.**
 >
-> *Heads up: on the first scan of a big library, it will happily eat your CPU/GPU for a bit while analyzing waveforms, BPM/key & running local ONNX vocal detection. Everything gets cached to disk afterwards, so it only hurts once.*
+> *Heads up: on the first scan of a big library, it will use some CPU in the background while analyzing waveforms, BPM/key & running local ONNX vocal detection (keeping your GPU free for DaVinci Resolve). Everything gets cached to disk afterwards, so it only hurts once.*
 
 An ultra-lightweight, blazing-fast, offline Windows sound & sample library browser built with Rust (`eframe`/`egui`, `rodio`, `symphonia`, `nucleo-matcher`, and `ort`).
 
 ![sfxlib demo](assets/demo.jpg)
 
 ## Features
-- **Waveforms & Playback**: Stereo waveform + clickable inline row previews, WAV/MP3/FLAC/OGG/AIFF/M4A playback, loop, auto-play, and `-60 dB` to `0 dB` fader.
+- **Multi-Library Management**: Add, switch between, and remove sound libraries from the `LIBRARIES` sidebar with live sample counts and full Unicode/Vietnamese title support.
+- **Waveforms & Playback**: Stereo waveform + clickable inline row previews, WAV/MP3/FLAC/OGG/AIFF/M4A playback, Loop, Auto-Play, and `-60 dB` to `0 dB` fader.
 - **Global Fuzzy Search**: `Ctrl+F` searches paths, BPM, key/note, and Vocal/Inst tags with collapsible folder groups.
-- **Auto Analysis & Vocal Tagging**: Background BPM, musical key/note, and local ONNX `Vocal`/`Inst` classification (DirectML GPU + CPU fallback), cached to disk.
-- **Drag-and-Drop**: Drag tracks or waveforms straight into DaVinci Resolve (`Auto-Switch Resolve`), or `Ctrl+Drag` / `m` (Move Mode) to organize folders with `Ctrl+Z` undo.
-- **Keyboard-First**: `Tab` switches panes, `WASD`/`hjkl`/arrows navigate & seek `±5s`, `Space` plays/pauses, `F5` refreshes.
+- **Auto Analysis & Vocal Tagging**: Background BPM, musical key/note, and local CPU ONNX `Vocal`/`Inst` classification (auto-unloads when idle), cached to disk.
+- **Drag-and-Drop**: Drag tracks or waveforms straight into DaVinci Resolve (`Focus Resolve on Drag`), or `Ctrl+Drag` / `m` (Move Mode) to organize folders with `Ctrl+Z` undo.
+- **Keyboard-First & UI Zoom**: `Tab` switches panes, `WASD`/`hjkl`/arrows navigate & seek `±5s`, `Space` plays/pauses, `F5` refreshes, and `Ctrl+Scroll` / `Ctrl+=`/`-`/`0` zooms the UI.
 - **Live Sync & Auto-Update**: Watches folders for changes, saves layout/cache in `%LOCALAPPDATA%\SoundBrowser\`, and updates in one click from GitHub Releases.
 
 ## Install (Windows)
