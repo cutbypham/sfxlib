@@ -11,8 +11,8 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use walkdir::WalkDir;
 
-use crate::audio::analysis::{analyze_fast, decode_vocal_slice, AudioAnalysis};
-use crate::audio::vocal::detect_vocal;
+use crate::audio::analysis::{analyze_fast, decode_vocal_slices, AudioAnalysis};
+use crate::audio::vocal::{detect_vocal_slices, vocal_hint_from_path};
 use crate::cache::{load_waveform_cache, CachedSample, ANALYSIS_VERSION};
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aiff", "aif", "m4a", "aac"];
@@ -233,14 +233,18 @@ impl LibraryScanner {
                         if active_gen.load(Ordering::Relaxed) != gen {
                             continue;
                         }
-                        let has_vocal = match decode_vocal_slice(&path) {
-                            Ok((vocal_slice, sample_rate)) => {
-                                if active_gen.load(Ordering::Relaxed) != gen {
-                                    continue;
+                        let has_vocal = if let Some(hint) = vocal_hint_from_path(&path) {
+                            hint
+                        } else {
+                            match decode_vocal_slices(&path) {
+                                Ok((slices, sample_rate)) => {
+                                    if active_gen.load(Ordering::Relaxed) != gen {
+                                        continue;
+                                    }
+                                    detect_vocal_slices(&path, &slices, sample_rate)
                                 }
-                                detect_vocal(&path, &vocal_slice, sample_rate)
+                                Err(_) => false,
                             }
-                            Err(_) => false,
                         };
                         if active_gen.load(Ordering::Relaxed) == gen {
                             let _ = tx.send(LibraryMessage::SampleVocalAnalyzed {
@@ -269,6 +273,18 @@ impl LibraryScanner {
             q.high_fast.push_front((generation, id, path));
             cvar.notify_all();
         }
+    }
+
+    /// Cancel any in-flight scan and clear queued analysis jobs, returning the new generation.
+    pub fn cancel(&self) -> u64 {
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut q) = self.queue.0.lock() {
+            q.high_fast.clear();
+            q.normal_fast.clear();
+            q.high_vocal.clear();
+            q.normal_vocal.clear();
+        }
+        gen
     }
 
     pub fn scan_directory(

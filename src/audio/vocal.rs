@@ -89,22 +89,51 @@ fn get_session() -> Option<&'static Mutex<Session>> {
         .as_ref()
 }
 
-pub fn detect_vocal(path: &Path, samples: &[f32], sample_rate: u32) -> bool {
+fn contains_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(token) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let end = abs + token.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+pub fn vocal_hint_from_path(path: &Path) -> Option<bool> {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     const VOCAL_HINTS: &[&str] = &[
-        "vocal", "vox", "acapella", "a capella", "lyric", "chorus", "singing", "choir", "voice",
-        "feat.", "feat ", "ft.", "ft ",
+        "vocal", "vocals", "vox", "acapella", "a capella", "lyric", "lyrics", "chorus",
+        "singing", "choir", "voice", "feat", "ft",
     ];
     const INST_HINTS: &[&str] = &[
-        "instrumental", "inst ", "_inst", "-inst", "(inst", "karaoke", "backing", "bgm",
-        "drum", "kick", "snare", "hat", "perc", "bass", "808", "sfx", "foley", "ambient",
+        "instrumental", "inst", "karaoke", "backing", "bgm", "drum", "drums", "kick", "snare",
+        "hat", "hihat", "perc", "bass", "808", "sfx", "foley", "ambient",
     ];
-    if VOCAL_HINTS.iter().any(|k| lower.contains(k)) {
-        return true;
+    if INST_HINTS.iter().any(|k| contains_token(&lower, k)) {
+        return Some(false);
     }
-    if INST_HINTS.iter().any(|k| lower.contains(k)) {
-        return false;
+    if VOCAL_HINTS.iter().any(|k| contains_token(&lower, k)) {
+        return Some(true);
     }
+    None
+}
+
+pub fn detect_vocal_slices(path: &Path, slices: &[Vec<f32>], sample_rate: u32) -> bool {
+    if let Some(hint) = vocal_hint_from_path(path) {
+        return hint;
+    }
+    slices
+        .iter()
+        .any(|slice| detect_vocal_audio(path, slice, sample_rate))
+}
+
+fn detect_vocal_audio(_path: &Path, samples: &[f32], sample_rate: u32) -> bool {
 
     if samples.len() < sample_rate as usize * 2 {
         return false;
@@ -187,14 +216,14 @@ pub fn detect_vocal(path: &Path, samples: &[f32], sample_rate: u32) -> bool {
     #[cfg(test)]
     println!(
         "  MDX stats ({:?}): input_rms={:.4} vocal_rms={:.4} ratio={:.3} active_frac={:.3}",
-        path.file_name().unwrap_or_default(),
+        _path.file_name().unwrap_or_default(),
         input_rms,
         vocal_rms,
         ratio,
         active_frac
     );
 
-    ratio > 0.14 && active_frac > 0.08
+    ratio > 0.20 && active_frac > 0.15
 }
 
 fn build_mdx_stft_input(samples: &[f32], scratch: &mut StftScratch) -> (f32, f32) {
@@ -275,13 +304,31 @@ mod tests {
 
     #[test]
     fn check_mdx_on_neffex() {
-        let vocal_path = Path::new(r"F:\Sound\YouTube Audio library\Happy\A Year Ago - NEFFEX.wav");
-        let inst_path = Path::new(r"F:\Sound\YouTube Audio library\Happy\Believe (Instrumental) - NEFFEX.wav");
-        let inst2_path = Path::new(r"F:\Sound\YouTube Audio library\Dark\Alias - Anno Domini Beats.wav");
-        for p in [vocal_path, inst_path, inst2_path] {
+        let vocal_paths = [
+            Path::new(r"F:\Sound\YouTube Audio library\Happy\A Year Ago - NEFFEX.wav"),
+            Path::new(r"E:\music\Heavenly.mp3"),
+            Path::new(r"E:\music\Love Is a Bitch.mp3"),
+            Path::new(r"E:\music\Sunsetz.mp3"),
+            Path::new(r"E:\music\Jorja Smith - Blue Lights ｜ A COLORS SHOW.mp3"),
+            Path::new(r"E:\music\Tate McRae - revolving door ⧸ sports car (VMA Live Studio Version).mp3"),
+            Path::new(r"E:\music\What Was I Made For？ [From The Motion Picture ＂Barbie＂].mp3"),
+        ];
+        for p in vocal_paths {
             if p.exists() {
                 let res = crate::audio::analysis::analyze_file(p).unwrap();
                 println!("{:?} -> has_vocal={:?}", p.file_name().unwrap(), res.has_vocal);
+                assert_eq!(res.has_vocal, Some(true), "expected vocal for {:?}", p);
+            }
+        }
+        let inst_paths = [
+            Path::new(r"F:\Sound\YouTube Audio library\Happy\Believe (Instrumental) - NEFFEX.wav"),
+            Path::new(r"F:\Sound\YouTube Audio library\Dark\Alias - Anno Domini Beats.wav"),
+        ];
+        for p in inst_paths {
+            if p.exists() {
+                let res = crate::audio::analysis::analyze_file(p).unwrap();
+                println!("{:?} -> has_vocal={:?}", p.file_name().unwrap(), res.has_vocal);
+                assert_eq!(res.has_vocal, Some(false), "expected inst for {:?}", p);
             }
         }
     }

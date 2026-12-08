@@ -12,6 +12,7 @@ use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
 /// Number of peak buckets generated for the waveform preview.
 pub const WAVEFORM_BUCKETS: usize = 2400;
@@ -91,9 +92,9 @@ pub fn analyze_fast(path: &Path) -> Result<AudioAnalysis, String> {
     })
 }
 
-/// Decode a ~7s mono slice from the track on demand for ONNX vocal detection,
-/// seeking directly to ~1/3 of the track when possible so long files aren't decoded in full.
-pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
+/// Decode up to 3 ~6.5s mono slices (at ~22%, 48%, 72%) on demand for ONNX vocal detection,
+/// avoiding full-file decodes while catching vocals even when a track has instrumental breaks.
+pub fn decode_vocal_slices(path: &Path) -> Result<(Vec<Vec<f32>>, u32), String> {
     let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -119,41 +120,65 @@ pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
     let sample_rate = codec_params.sample_rate.unwrap_or(44_100);
-    let vocal_len = (sample_rate as usize).saturating_mul(7);
-
-    let mut seeked = false;
-    if let Some(n_frames) = codec_params.n_frames {
-        if n_frames > vocal_len as u64 {
-            let start_frame = (n_frames / 3).min(n_frames.saturating_sub(vocal_len as u64));
-            if format
-                .seek(
-                    SeekMode::Coarse,
-                    SeekTo::TimeStamp {
-                        ts: start_frame,
-                        track_id,
-                    },
-                )
-                .is_ok()
-            {
-                seeked = true;
-            }
-        }
-    }
+    let vocal_len = (sample_rate as usize).saturating_mul(65) / 10;
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Failed to create decoder: {e}"))?;
 
-    // If we couldn't seek, cap decoding at ~14s so long files remain bounded.
-    let max_decode = if seeked {
-        vocal_len
-    } else {
-        (sample_rate as usize).saturating_mul(14)
-    };
-    let mut mono = Vec::with_capacity(max_decode.min(44_100 * 14));
+    let total_secs = codec_params
+        .n_frames
+        .filter(|_| sample_rate > 0)
+        .map(|n| n as f64 / sample_rate as f64)
+        .unwrap_or(0.0);
+
+    let mut slices = Vec::new();
+    if total_secs >= 20.0 {
+        for frac in [0.22_f64, 0.48, 0.72] {
+            let target = (total_secs * frac).min((total_secs - 7.0).max(0.0));
+            let time = Time::new(target.trunc() as u64, target.fract());
+            if format
+                .seek(
+                    SeekMode::Coarse,
+                    SeekTo::Time {
+                        time,
+                        track_id: Some(track_id),
+                    },
+                )
+                .is_ok()
+            {
+                decoder.reset();
+                let window = decode_window(&mut *format, &mut *decoder, track_id, vocal_len);
+                if !window.is_empty() {
+                    slices.push(window);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    if slices.is_empty() {
+        let max_decode = (sample_rate as usize).saturating_mul(14);
+        let mono = decode_window(&mut *format, &mut *decoder, track_id, max_decode);
+        if !mono.is_empty() {
+            slices.push(mono);
+        }
+    }
+
+    Ok((slices, sample_rate))
+}
+
+fn decode_window(
+    format: &mut dyn symphonia::core::formats::FormatReader,
+    decoder: &mut dyn symphonia::core::codecs::Decoder,
+    track_id: u32,
+    max_frames: usize,
+) -> Vec<f32> {
+    let mut mono = Vec::with_capacity(max_frames.min(48_000 * 14));
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
-    while mono.len() < max_decode {
+    while mono.len() < max_frames {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             Err(SymphoniaError::IoError(err))
@@ -191,7 +216,7 @@ pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
         buf.copy_interleaved_ref(decoded);
         let interleaved = buf.samples();
 
-        let needed = max_decode - mono.len();
+        let needed = max_frames - mono.len();
         let frames = (interleaved.len() / channels).min(needed);
         mono.reserve(frames);
         for frame in interleaved.chunks_exact(channels).take(frames) {
@@ -200,13 +225,7 @@ pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
         }
     }
 
-    if !seeked && mono.len() > vocal_len {
-        let start = (mono.len() / 3).min(mono.len().saturating_sub(vocal_len));
-        let slice = mono[start..(start + vocal_len).min(mono.len())].to_vec();
-        return Ok((slice, sample_rate));
-    }
-
-    Ok((mono, sample_rate))
+    mono
 }
 
 /// Decode an audio file and compute its duration, waveform peaks, BPM, note, and vocal tag.
@@ -214,10 +233,10 @@ pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
 pub fn analyze_file(path: &Path) -> Result<AudioAnalysis, String> {
     let mut analysis = analyze_fast(path)?;
     if analysis.has_vocal.is_none() {
-        if let Ok((vocal_slice, sample_rate)) = decode_vocal_slice(path) {
-            analysis.has_vocal = Some(crate::audio::vocal::detect_vocal(
+        if let Ok((slices, sample_rate)) = decode_vocal_slices(path) {
+            analysis.has_vocal = Some(crate::audio::vocal::detect_vocal_slices(
                 path,
-                &vocal_slice,
+                &slices,
                 sample_rate,
             ));
         } else {

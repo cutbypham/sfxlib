@@ -16,6 +16,8 @@ fn default_true() -> bool {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub libraries: Vec<PathBuf>,
     pub last_library: Option<PathBuf>,
     pub last_folder_filter: Option<String>,
     pub expanded_folders: HashSet<String>,
@@ -36,6 +38,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            libraries: Vec::new(),
             last_library: None,
             last_folder_filter: None,
             expanded_folders: HashSet::new(),
@@ -52,7 +55,7 @@ impl Default for AppConfig {
     }
 }
 
-pub const ANALYSIS_VERSION: u32 = 7;
+pub const ANALYSIS_VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CachedSample {

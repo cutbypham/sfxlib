@@ -111,6 +111,7 @@ pub struct SoundBrowserApp {
     active_generation: u64,
 
     library_root: Option<PathBuf>,
+    libraries: Vec<PathBuf>,
     entries: Vec<SampleEntry>,
     folder_tree: Option<FolderNode>,
     analyzed_count: usize,
@@ -136,6 +137,7 @@ pub struct SoundBrowserApp {
     path_col_width: f32,
     move_mode: bool,
     show_shortcuts: bool,
+    show_no_library_popup: bool,
     status_error: Option<String>,
 
     favorites: HashSet<String>,
@@ -163,6 +165,8 @@ impl SoundBrowserApp {
         #[cfg(windows)]
         crate::apply_crisp_titlebar_icon(cc);
 
+        configure_unicode_fonts(&cc.egui_ctx);
+
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(30, 30, 32);
         visuals.extreme_bg_color = Color32::from_rgb(20, 20, 22);
@@ -183,12 +187,20 @@ impl SoundBrowserApp {
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
         check_for_updates(update_tx.clone(), cc.egui_ctx.clone());
 
+        let mut libraries = Vec::new();
+        for lib in config.libraries {
+            if !libraries.contains(&lib) {
+                libraries.push(lib);
+            }
+        }
+
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
             player,
             scanner: LibraryScanner::new(),
             active_generation: 0,
             library_root: None,
+            libraries,
             entries: Vec::new(),
             folder_tree: None,
             analyzed_count: 0,
@@ -216,6 +228,7 @@ impl SoundBrowserApp {
             path_col_width: config.path_col_width.unwrap_or(360.0).max(220.0),
             move_mode: false,
             show_shortcuts: false,
+            show_no_library_popup: false,
             status_error,
             favorites: config.favorites,
             expanded_folders: config.expanded_folders,
@@ -237,21 +250,65 @@ impl SoundBrowserApp {
         if let Some(last_lib) = config.last_library.filter(|p| p.is_dir()) {
             app.load_library(last_lib, false);
         }
+        app.show_no_library_popup = app.libraries.is_empty();
 
         app
     }
 
-    fn open_folder_dialog(&mut self) {
+    fn add_library_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
-            .set_title("Select Sound Library Folder")
+            .set_title("Add Sound Library Folder")
             .pick_folder()
         {
-            self.load_library(folder, true);
+            if !self.libraries.contains(&folder) {
+                self.libraries.push(folder.clone());
+            }
+            if self.library_root.as_ref() != Some(&folder) {
+                self.load_library(folder, true);
+            } else {
+                self.save_app_config();
+            }
+        }
+    }
+
+    fn unload_library(&mut self) {
+        self.player.stop();
+        self.active_generation = self.scanner.cancel();
+        self._watcher = None;
+        self.watcher_rx = None;
+        self.pending_rescan_at = None;
+        self.library_root = None;
+        self.entries.clear();
+        self.filtered_samples.clear();
+        self.display_rows.clear();
+        self.display_rows_dirty = false;
+        self.folder_tree = None;
+        self.folder_filter = None;
+        self.expanded_folders.clear();
+        self.search_expanded_folders.clear();
+        self.selected_entry_id = None;
+        self.analyzed_count = 0;
+        self.vocal_analyzed_count = 0;
+        self.show_no_library_popup = self.libraries.is_empty();
+        self.save_app_config();
+    }
+
+    fn remove_library(&mut self, path: &PathBuf) {
+        self.libraries.retain(|p| p != path);
+        if self.library_root.as_ref() == Some(path) {
+            if let Some(next) = self.libraries.iter().find(|p| p.is_dir()).cloned() {
+                self.load_library(next, true);
+            } else {
+                self.unload_library();
+            }
+        } else {
+            self.save_app_config();
         }
     }
 
     fn save_app_config(&self) {
         save_config(&AppConfig {
+            libraries: self.libraries.clone(),
             last_library: self.library_root.clone(),
             last_folder_filter: self.folder_filter.clone(),
             expanded_folders: self.expanded_folders.clone(),
@@ -289,16 +346,23 @@ impl SoundBrowserApp {
         self.player.stop();
         self.entries.clear();
         self.filtered_samples.clear();
+        self.display_rows.clear();
+        self.display_rows_dirty = false;
         self.folder_tree = None;
         if reset_folder_state {
             self.folder_filter = None;
             self.expanded_folders.clear();
+            self.search_expanded_folders.clear();
         }
         self.selected_entry_id = None;
         self.analyzed_count = 0;
         self.vocal_analyzed_count = 0;
         self.status_error = None;
         self.pending_rescan_at = None;
+        if !self.libraries.contains(&root) {
+            self.libraries.push(root.clone());
+        }
+        self.show_no_library_popup = false;
         self.library_root = Some(root.clone());
         self.save_app_config();
         self.start_watcher(&root);
@@ -1038,8 +1102,12 @@ impl SoundBrowserApp {
                 ui.add_space(4.0);
                 // Transport & library bar
                 ui.horizontal(|ui| {
-                    if ui.button("📂 Open Library...").clicked() {
-                        self.open_folder_dialog();
+                    if ui
+                        .button("📂 Add Library...")
+                        .on_hover_text("Add a sound library folder")
+                        .clicked()
+                    {
+                        self.add_library_dialog();
                     }
                     if ui
                         .button("Refresh")
@@ -1465,39 +1533,197 @@ impl SoundBrowserApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("LIBRARIES").strong().size(12.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("+ Add")
+                            .on_hover_text("Add a sound library folder")
+                            .clicked()
+                        {
+                            self.add_library_dialog();
+                        }
+                    });
                 });
                 ui.separator();
 
                 let mut clear_folder_filter = false;
-                if let Some(root_name) = self
-                    .library_root
-                    .as_ref()
-                    .map(|r| r.file_name().and_then(|n| n.to_str()).unwrap_or("Library").to_string())
-                {
-                    ui.horizontal(|ui| {
-                        let selected = self.folder_filter.is_none();
-                        if ui
-                            .selectable_label(selected, format!("🎵 {}", root_name))
-                            .clicked()
-                        {
-                            clear_folder_filter = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{} samples", self.entries.len()))
-                                    .small()
-                                    .color(Color32::from_gray(150)),
-                            );
-                        });
-                    });
-                } else {
+                let mut switch_library: Option<PathBuf> = None;
+                let mut remove_library_path: Option<PathBuf> = None;
+                let mut rescan_active = false;
+
+                if self.libraries.is_empty() {
                     ui.label(
-                        RichText::new("No library loaded")
+                        RichText::new("No libraries added")
                             .small()
                             .color(Color32::from_gray(140)),
                     );
+                } else {
+                    for lib_path in &self.libraries {
+                        let is_active = self.library_root.as_ref() == Some(lib_path);
+                        let exists = lib_path.is_dir();
+                        let lib_name = lib_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("Library");
+                        let label_text = if exists {
+                            format!("🎵 {}", lib_name)
+                        } else {
+                            format!("🎵 {} (missing)", lib_name)
+                        };
+
+                        ui.horizontal(|ui| {
+                            let selected = is_active && self.folder_filter.is_none();
+                            let remove_btn_w = 20.0_f32;
+                            let spacing_x = ui.spacing().item_spacing.x;
+                            let row_w = (ui.available_width() - remove_btn_w - spacing_x).max(60.0);
+                            let (row_rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(row_w, 22.0),
+                                egui::Sense::click(),
+                            );
+
+                            if ui.is_rect_visible(row_rect) {
+                                let bg = if selected {
+                                    Some(ui.visuals().selection.bg_fill)
+                                } else if resp.hovered() {
+                                    Some(ui.visuals().widgets.hovered.bg_fill)
+                                } else {
+                                    None
+                                };
+                                if let Some(fill) = bg {
+                                    ui.painter().rect_filled(row_rect, 3.0, fill);
+                                }
+
+                                let count_text = if is_active {
+                                    Some(format!("{} samples", self.entries.len()))
+                                } else {
+                                    None
+                                };
+                                let count_galley = count_text.as_deref().map(|t| {
+                                    ui.painter().layout_no_wrap(
+                                        t.to_string(),
+                                        egui::FontId::proportional(11.0),
+                                        if selected {
+                                            Color32::from_gray(225)
+                                        } else {
+                                            Color32::from_gray(150)
+                                        },
+                                    )
+                                });
+                                let count_w = count_galley
+                                    .as_ref()
+                                    .map(|g| g.size().x + 8.0)
+                                    .unwrap_or(0.0);
+
+                                let text_color = if !exists {
+                                    Color32::from_gray(130)
+                                } else if selected {
+                                    Color32::WHITE
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let label_max_w = (row_rect.width() - 12.0 - count_w).max(20.0);
+                                let label_galley = ui.painter().layout(
+                                    label_text.clone(),
+                                    egui::FontId::proportional(13.0),
+                                    text_color,
+                                    label_max_w,
+                                );
+                                let text_clip = row_rect.shrink2(Vec2::new(6.0, 0.0));
+                                let painter = ui.painter().with_clip_rect(text_clip);
+                                let label_pos = egui::pos2(
+                                    row_rect.left() + 6.0,
+                                    row_rect.center().y - label_galley.size().y * 0.5,
+                                );
+                                painter.galley(label_pos, label_galley, text_color);
+
+                                if let Some(cg) = count_galley {
+                                    let c_pos = egui::pos2(
+                                        row_rect.right() - 6.0 - cg.size().x,
+                                        row_rect.center().y - cg.size().y * 0.5,
+                                    );
+                                    painter.galley(c_pos, cg, Color32::from_gray(150));
+                                }
+                            }
+
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if exists {
+                                    lib_path.display().to_string()
+                                } else {
+                                    format!("Missing folder: {}", lib_path.display())
+                                });
+                            if resp.clicked() {
+                                if is_active {
+                                    clear_folder_filter = true;
+                                } else if exists {
+                                    switch_library = Some(lib_path.clone());
+                                }
+                            }
+                            resp.context_menu(|ui| {
+                                if is_active && ui.button("Rescan Library").clicked() {
+                                    rescan_active = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Remove Library").clicked() {
+                                    remove_library_path = Some(lib_path.clone());
+                                    ui.close_menu();
+                                }
+                            });
+
+                            let (rect, remove_resp) = ui.allocate_exact_size(
+                                Vec2::splat(remove_btn_w),
+                                egui::Sense::click(),
+                            );
+                            let anim_id = ui.make_persistent_id(("remove_lib_anim", lib_path));
+                            let hover_t = ui.ctx().animate_bool_with_time(
+                                anim_id,
+                                remove_resp.hovered(),
+                                0.14,
+                            );
+                            if ui.is_rect_visible(rect) {
+                                let bg_alpha = (hover_t * 235.0).round() as u8;
+                                let bg_color = if remove_resp.is_pointer_button_down_on() {
+                                    Color32::from_rgb(160, 38, 38)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(200, 52, 52, bg_alpha)
+                                };
+                                ui.painter().rect_filled(rect, 4.0, bg_color);
+
+                                let icon_gray = (165.0 + hover_t * 90.0).round() as u8;
+                                let icon_color = Color32::from_rgb(
+                                    icon_gray,
+                                    (165.0 + hover_t * 75.0).round() as u8,
+                                    (165.0 + hover_t * 75.0).round() as u8,
+                                );
+                                let c = rect.center();
+                                let r = 4.2 + hover_t * 0.7;
+                                let stroke = Stroke::new(1.6_f32, icon_color);
+                                ui.painter().line_segment(
+                                    [c + Vec2::new(-r, -r), c + Vec2::new(r, r)],
+                                    stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [c + Vec2::new(-r, r), c + Vec2::new(r, -r)],
+                                    stroke,
+                                );
+                            }
+                            if remove_resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Remove library from list (does not delete files)")
+                                .clicked()
+                            {
+                                remove_library_path = Some(lib_path.clone());
+                            }
+                        });
+                    }
                 }
-                if clear_folder_filter {
+
+                if let Some(path) = remove_library_path {
+                    self.remove_library(&path);
+                } else if let Some(path) = switch_library {
+                    self.load_library(path, true);
+                } else if rescan_active {
+                    self.rescan_current_library();
+                } else if clear_folder_filter {
                     self.folder_filter = None;
                     self.save_app_config();
                     self.recompute_filter();
@@ -2184,6 +2410,41 @@ impl eframe::App for SoundBrowserApp {
             }
         }
 
+        if self.show_no_library_popup && self.libraries.is_empty() {
+            let mut open = true;
+            let mut add_clicked = false;
+            let mut dismiss_clicked = false;
+            egui::Window::new("No Sound Library")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label("You don't have any sound libraries added yet.");
+                    ui.label(
+                        RichText::new("Add a folder containing audio files to start browsing.")
+                            .small()
+                            .color(Color32::from_gray(170)),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("📂 Add Sound Library...").clicked() {
+                            add_clicked = true;
+                        }
+                        if ui.button("Later").clicked() {
+                            dismiss_clicked = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                });
+            if add_clicked {
+                self.add_library_dialog();
+            } else if !open || dismiss_clicked {
+                self.show_no_library_popup = false;
+            }
+        }
+
         if self.show_shortcuts {
             let mut open = self.show_shortcuts;
             egui::Window::new("Keyboard Shortcuts")
@@ -2765,4 +3026,85 @@ fn render_folder_node(
             *expanded_changed = true;
         }
     }
+}
+
+fn configure_unicode_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts_dir = windir.join("Fonts");
+
+    let mut load_font = |key: &str, filename: &str| -> bool {
+        let path = fonts_dir.join(filename);
+        if let Ok(bytes) = std::fs::read(&path) {
+            fonts
+                .font_data
+                .insert(key.to_owned(), egui::FontData::from_owned(bytes));
+            true
+        } else {
+            false
+        }
+    };
+
+    for (key, file) in [
+        ("win_segoeui", "segoeui.ttf"),
+        ("win_tahoma", "tahoma.ttf"),
+        ("win_seguisym", "seguisym.ttf"),
+        ("win_yugoth", "YuGothR.ttc"),
+        ("win_msyh", "msyh.ttc"),
+        ("win_malgun", "malgun.ttf"),
+        ("win_seguiemj", "seguiemj.ttf"),
+        ("win_consola", "consola.ttf"),
+    ] {
+        load_font(key, file);
+    }
+
+    if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        // Put Segoe UI first so Latin and Vietnamese share one consistent font
+        // instead of mixing Ubuntu-Light with fallback glyphs.
+        let mut ordered: Vec<String> = Vec::new();
+        for key in [
+            "win_segoeui",
+            "win_tahoma",
+            "win_seguisym",
+            "win_yugoth",
+            "win_msyh",
+            "win_malgun",
+        ] {
+            if fonts.font_data.contains_key(key) {
+                ordered.push(key.to_owned());
+            }
+        }
+        ordered.extend(prop.drain(..));
+        if fonts.font_data.contains_key("win_seguiemj") {
+            ordered.push("win_seguiemj".to_owned());
+        }
+        *prop = ordered;
+    }
+
+    let mut mono_ordered: Vec<String> = Vec::new();
+    for key in [
+        "win_consola",
+        "win_segoeui",
+        "win_tahoma",
+        "win_seguisym",
+        "win_yugoth",
+        "win_msyh",
+        "win_malgun",
+    ] {
+        if fonts.font_data.contains_key(key) {
+            mono_ordered.push(key.to_owned());
+        }
+    }
+
+    if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        mono_ordered.extend(mono.drain(..));
+        if fonts.font_data.contains_key("win_seguiemj") {
+            mono_ordered.push("win_seguiemj".to_owned());
+        }
+        *mono = mono_ordered;
+    }
+
+    ctx.set_fonts(fonts);
 }
