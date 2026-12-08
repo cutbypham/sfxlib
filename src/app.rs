@@ -1465,7 +1465,7 @@ impl SoundBrowserApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(tree) = &self.folder_tree {
-                            for child in tree.children.values() {
+                            for child in tree.sorted_children() {
                                 render_folder_node(
                                     ui,
                                     child,
@@ -2528,7 +2528,7 @@ fn collect_visible_folders(
     expanded: &HashSet<String>,
     out: &mut Vec<(String, bool)>,
 ) {
-    for child in node.children.values() {
+    for child in node.sorted_children() {
         let has_children = !child.children.is_empty();
         out.push((child.full_rel_path.clone(), has_children));
         if has_children && expanded.contains(&child.full_rel_path) {
@@ -2607,7 +2607,7 @@ fn render_folder_node(
                 }
             })
             .body(|ui| {
-                for child in node.children.values() {
+                for child in node.sorted_children() {
                     render_folder_node(
                         ui,
                         child,

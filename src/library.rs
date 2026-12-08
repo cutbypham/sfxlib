@@ -73,6 +73,17 @@ impl FolderNode {
             current.total_count += 1;
         }
     }
+
+    pub fn sorted_children(&self) -> Vec<&FolderNode> {
+        let mut list: Vec<&FolderNode> = self.children.values().collect();
+        list.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        list
+    }
 }
 
 pub enum LibraryMessage {
