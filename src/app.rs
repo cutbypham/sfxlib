@@ -1641,6 +1641,7 @@ impl SoundBrowserApp {
             // Sample table
             let mut sort_clicked: Option<SortColumn> = None;
             let mut row_clicked: Option<usize> = None;
+            let mut wave_seek_clicked: Option<(usize, f32)> = None;
             let mut drag_started_sample: Option<(usize, PathBuf, String)> = None;
             let mut fav_toggled_path: Option<String> = None;
             let mut vocal_toggled: Option<(String, bool)> = None;
@@ -1783,40 +1784,85 @@ impl SoundBrowserApp {
                                     row.set_selected(is_selected);
 
                                     row.col(|ui| {
-                                        let widget = if is_searching && !*indented {
-                                            let job = build_highlighted_path_job(
-                                                &entry.display_path,
-                                                &filtered.matched_indices,
-                                            );
-                                            egui::Label::new(job)
-                                                .selectable(false)
-                                                .wrap_mode(egui::TextWrapMode::Extend)
-                                                .sense(Sense::click_and_drag())
-                                        } else {
-                                            let name = if *indented {
-                                                format!("    {}", entry.file_name)
-                                            } else {
-                                                entry.file_name.clone()
-                                            };
-                                            egui::Label::new(name)
-                                                .selectable(false)
-                                                .wrap_mode(egui::TextWrapMode::Extend)
-                                                .sense(Sense::click_and_drag())
-                                        };
-                                        let label_resp = ui.add(widget).on_hover_text(format!(
-                                            "{}\n(Drag: import to Resolve | Ctrl+Drag: move to folder)",
-                                            entry.display_path
-                                        ));
-                                        if label_resp.clicked() {
-                                            row_clicked = Some(entry.id);
-                                        }
-                                        if label_resp.drag_started() {
-                                            drag_started_sample = Some((
-                                                entry.id,
-                                                entry.path.clone(),
-                                                entry.file_name.clone(),
-                                            ));
-                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if let Some(a) = &entry.analysis {
+                                                    if !a.waveform.is_empty() {
+                                                        let is_playing_this = self
+                                                            .player
+                                                            .current_path()
+                                                            .is_some_and(|p| p == entry.path)
+                                                            && (self.player.is_playing()
+                                                                || self.player.is_paused());
+                                                        let progress = if is_playing_this
+                                                            && !a.duration.is_zero()
+                                                        {
+                                                            Some(
+                                                                (self.player.position().as_secs_f32()
+                                                                    / a.duration.as_secs_f32())
+                                                                .clamp(0.0, 1.0),
+                                                            )
+                                                        } else {
+                                                            None
+                                                        };
+                                                        if let Some(frac) = draw_mini_waveform_cell(
+                                                            ui,
+                                                            124.0,
+                                                            &a.waveform,
+                                                            progress,
+                                                        ) {
+                                                            wave_seek_clicked =
+                                                                Some((entry.id, frac));
+                                                        }
+                                                    }
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let widget = if is_searching && !*indented {
+                                                            let job = build_highlighted_path_job(
+                                                                &entry.display_path,
+                                                                &filtered.matched_indices,
+                                                            );
+                                                            egui::Label::new(job)
+                                                                .selectable(false)
+                                                                .truncate()
+                                                                .sense(Sense::click_and_drag())
+                                                        } else {
+                                                            let name = if *indented {
+                                                                format!("    {}", entry.file_name)
+                                                            } else {
+                                                                entry.file_name.clone()
+                                                            };
+                                                            egui::Label::new(name)
+                                                                .selectable(false)
+                                                                .truncate()
+                                                                .sense(Sense::click_and_drag())
+                                                        };
+                                                        let label_resp = ui
+                                                            .add(widget)
+                                                            .on_hover_text(format!(
+                                                                "{}\n(Drag: import to Resolve | Ctrl+Drag: move to folder)",
+                                                                entry.display_path
+                                                            ));
+                                                        if label_resp.clicked() {
+                                                            row_clicked = Some(entry.id);
+                                                        }
+                                                        if label_resp.drag_started() {
+                                                            drag_started_sample = Some((
+                                                                entry.id,
+                                                                entry.path.clone(),
+                                                                entry.file_name.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
                                     });
                                     row.col(|ui| {
                                         if star_cell_button(ui, is_fav) {
@@ -1911,6 +1957,26 @@ impl SoundBrowserApp {
                     self.internal_drag = Some(sample);
                 } else if let Err(e) = start_file_drag(&sample.1, self.auto_switch_resolve) {
                     self.status_error = Some(e);
+                }
+            } else if let Some((id, frac)) = wave_seek_clicked {
+                self.active_pane = ActivePane::Samples;
+                if let Some(entry) = self.entries.get(id) {
+                    let path = entry.path.clone();
+                    let duration = entry
+                        .analysis
+                        .as_ref()
+                        .map(|a| a.duration)
+                        .unwrap_or(Duration::ZERO);
+                    let already_active = self.player.current_path().is_some_and(|p| p == path)
+                        && (self.player.is_playing() || self.player.is_paused());
+                    self.selected_entry_id = Some(id);
+                    if !already_active {
+                        let _ = self.player.play_file(&path);
+                    }
+                    if !duration.is_zero() {
+                        let target = Duration::from_secs_f32(duration.as_secs_f32() * frac);
+                        self.player.seek(target);
+                    }
                 }
             } else if let Some(id) = row_clicked {
                 self.active_pane = ActivePane::Samples;
@@ -2056,6 +2122,86 @@ impl eframe::App for SoundBrowserApp {
             self.unsaved_cache_updates = 0;
         }
     }
+}
+
+fn draw_mini_waveform_cell(
+    ui: &mut egui::Ui,
+    width: f32,
+    peaks: &[(f32, f32)],
+    progress: Option<f32>,
+) -> Option<f32> {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
+    let painter = ui.painter_at(rect);
+
+    let pad_x = 3.0;
+    let inner_w = (rect.width() - pad_x * 2.0).max(12.0);
+    let step_px = 3.0_f32;
+    let num_bars = (inner_w / step_px).floor().clamp(8.0, 80.0) as usize;
+    let bar_w = 1.8_f32;
+    let center_y = rect.center().y;
+    let half_h = (rect.height() * 0.42).max(2.0);
+
+    let hovered = resp.hovered();
+    let base_color = if hovered {
+        Color32::from_rgb(162, 184, 170)
+    } else {
+        Color32::from_rgb(118, 134, 124)
+    };
+    let played_color = Color32::from_rgb(90, 212, 136);
+
+    let bucket_step = peaks.len() as f32 / num_bars as f32;
+    for i in 0..num_bars {
+        let start = ((i as f32) * bucket_step) as usize;
+        let end = (((i + 1) as f32) * bucket_step).ceil() as usize;
+        let end = end.min(peaks.len()).max(start + 1);
+        let mut amp = 0.0_f32;
+        for &(mn, mx) in &peaks[start..end] {
+            amp = amp.max(mn.abs()).max(mx.abs());
+        }
+        let h = (amp.clamp(0.05, 1.0) * half_h).max(1.2);
+        let t = i as f32 / (num_bars - 1).max(1) as f32;
+        let x = rect.left() + pad_x + (i as f32) * (inner_w / num_bars as f32);
+        let color = if progress.is_some_and(|p| t <= p) {
+            played_color
+        } else {
+            base_color
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                Pos2::new(x, center_y - h),
+                Pos2::new(x + bar_w, center_y + h),
+            ),
+            0.5,
+            color,
+        );
+    }
+
+    if let Some(p) = progress {
+        let px = rect.left() + pad_x + p * inner_w;
+        painter.line_segment(
+            [Pos2::new(px, rect.top() + 1.0), Pos2::new(px, rect.bottom() - 1.0)],
+            Stroke::new(1.5_f32, Color32::from_rgb(235, 70, 62)),
+        );
+    }
+
+    if hovered {
+        if let Some(pos) = resp.hover_pos() {
+            let hx = pos.x.clamp(rect.left() + pad_x, rect.right() - pad_x);
+            painter.line_segment(
+                [Pos2::new(hx, rect.top() + 1.0), Pos2::new(hx, rect.bottom() - 1.0)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+            );
+        }
+    }
+
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let frac = ((pos.x - (rect.left() + pad_x)) / inner_w).clamp(0.0, 1.0);
+            return Some(frac);
+        }
+    }
+
+    None
 }
 
 fn build_highlighted_path_job(path: &str, matched_indices: &[u32]) -> egui::text::LayoutJob {
