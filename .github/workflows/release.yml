@@ -2,6 +2,10 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
     tags:
       - "v*"
   workflow_dispatch:
@@ -20,13 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Determine version
+      - name: Determine version & check if release needed
         id: ver
         shell: pwsh
         run: |
@@ -41,10 +39,30 @@ jobs:
           }
           echo "version=$v" >> $env:GITHUB_OUTPUT
 
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main") {
+            $existing = git ls-remote --tags origin "refs/tags/v$v"
+            if ($existing) {
+              Write-Host "Tag v$v already exists; skipping auto-release."
+              echo "should_release=false" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+          }
+          echo "should_release=true" >> $env:GITHUB_OUTPUT
+
+      - name: Install Rust toolchain
+        if: steps.ver.outputs.should_release == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        if: steps.ver.outputs.should_release == 'true'
+        uses: Swatinem/rust-cache@v2
+
       - name: Build release binary
+        if: steps.ver.outputs.should_release == 'true'
         run: cargo build --release
 
       - name: Package portable ZIP
+        if: steps.ver.outputs.should_release == 'true'
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
@@ -58,6 +76,7 @@ jobs:
           Remove-Item -Recurse -Force $stage
 
       - name: Build Windows installer (Inno Setup)
+        if: steps.ver.outputs.should_release == 'true'
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
@@ -67,17 +86,18 @@ jobs:
           }
           & $iscc "/DAppVersion=$v" "installer\sfxlib.iss"
 
-      - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create GitHub Release
+        if: steps.ver.outputs.should_release == 'true' && github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
           generate_release_notes: true
           files: |
             dist/sfxlib-v*-windows-x64-setup.exe
             dist/sfxlib-v*-windows-x64-portable.zip
 
       - name: Upload workflow artifacts (manual runs)
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.ver.outputs.should_release == 'true' && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: sfxlib-windows-release
