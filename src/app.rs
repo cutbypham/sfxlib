@@ -827,6 +827,17 @@ impl SoundBrowserApp {
         }
 
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            if self.folder_filter.is_some()
+                || self.favorites_only
+                || self.vocal_filter != VocalFilter::All
+            {
+                self.folder_filter = None;
+                self.favorites_only = false;
+                self.vocal_filter = VocalFilter::All;
+                self.search_expanded_folders.clear();
+                self.recompute_filter();
+                self.save_app_config();
+            }
             ctx.memory_mut(|m| m.request_focus(search_id));
             if !self.search_query.is_empty() {
                 let mut state = egui::TextEdit::load_state(ctx, search_id).unwrap_or_default();
