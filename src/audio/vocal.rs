@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use ort::ep::DirectML;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 
@@ -15,6 +16,25 @@ const CHUNK_SAMPLES: usize = DIM_T * HOP;
 
 static MDX_SESSION: OnceLock<Option<Mutex<Session>>> = OnceLock::new();
 static MDX_STFT_CACHE: OnceLock<(Arc<dyn Fft<f32>>, Vec<f32>)> = OnceLock::new();
+
+struct StftScratch {
+    padded: Vec<f32>,
+    buf: Vec<Complex32>,
+    data: Vec<f32>,
+}
+
+static STFT_SCRATCH: OnceLock<Mutex<StftScratch>> = OnceLock::new();
+
+fn get_stft_scratch() -> &'static Mutex<StftScratch> {
+    STFT_SCRATCH.get_or_init(|| {
+        let pad = N_FFT / 2;
+        Mutex::new(StftScratch {
+            padded: vec![0.0_f32; CHUNK_SAMPLES + 2 * pad],
+            buf: vec![Complex32::new(0.0, 0.0); N_FFT],
+            data: vec![0.0_f32; 4 * DIM_F * DIM_T],
+        })
+    })
+}
 
 fn get_stft_resources() -> &'static (Arc<dyn Fft<f32>>, Vec<f32>) {
     MDX_STFT_CACHE.get_or_init(|| {
@@ -48,11 +68,16 @@ fn get_session() -> Option<&'static Mutex<Session>> {
         .get_or_init(|| {
             let model_path = find_model_path()?;
             let env = ort::init().with_name("sound-browser").build().ok()?;
+            let threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 6))
+                .unwrap_or(2);
             Session::builder(&env)
                 .ok()?
-                .with_intra_threads(2)
+                .with_execution_providers([DirectML::default().build()])
                 .ok()?
-                .commit_from_file(model_path)
+                .with_intra_threads(threads)
+                .ok()?
+                .commit_from_file(&model_path)
                 .ok()
                 .map(Mutex::new)
         })
@@ -94,12 +119,16 @@ pub fn detect_vocal(path: &Path, samples: &[f32], sample_rate: u32) -> bool {
     let start = (pcm_44k.len() - CHUNK_SAMPLES) / 2;
     let window = &pcm_44k[start..start + CHUNK_SAMPLES];
 
-    let (input_tensor_data, input_rms) = build_mdx_stft_input(window);
-    if input_rms < 1e-4 {
+    let Ok(mut scratch) = get_stft_scratch().lock() else {
+        return false;
+    };
+    let (input_rms, vocal_band_frac) = build_mdx_stft_input(window, &mut scratch);
+    if input_rms < 1e-4 || vocal_band_frac < 0.02 {
         return false;
     }
 
-    let Ok(input_tensor) = Tensor::from_array(([1usize, 4, DIM_F, DIM_T], input_tensor_data))
+    let Ok(input_tensor) =
+        TensorRef::from_array_view(([1usize, 4, DIM_F, DIM_T], scratch.data.as_slice()))
     else {
         return false;
     };
@@ -163,18 +192,21 @@ pub fn detect_vocal(path: &Path, samples: &[f32], sample_rate: u32) -> bool {
     ratio > 0.14 && active_frac > 0.08
 }
 
-fn build_mdx_stft_input(samples: &[f32]) -> (Vec<f32>, f32) {
+fn build_mdx_stft_input(samples: &[f32], scratch: &mut StftScratch) -> (f32, f32) {
     let (fft, hann) = get_stft_resources();
 
-    // Reflect/zero-pad input by N_FFT/2 on both sides so we get DIM_T centered frames
+    // Zero-pad input by N_FFT/2 on both sides so we get DIM_T centered frames
     let pad = N_FFT / 2;
-    let mut padded = vec![0.0_f32; samples.len() + 2 * pad];
-    padded[pad..pad + samples.len()].copy_from_slice(samples);
+    let required_padded = samples.len() + 2 * pad;
+    if scratch.padded.len() != required_padded {
+        scratch.padded.resize(required_padded, 0.0);
+    }
+    scratch.padded[..pad].fill(0.0);
+    scratch.padded[pad..pad + samples.len()].copy_from_slice(samples);
+    scratch.padded[pad + samples.len()..].fill(0.0);
 
     let stride = DIM_F * DIM_T;
-    let mut data = vec![0.0_f32; 4 * stride];
-    let mut buf = vec![Complex32::new(0.0, 0.0); N_FFT];
-
+    let mut vocal_energy = 0.0_f64;
     let mut total_energy = 0.0_f64;
     let bin_start = 20usize;
     let bin_end = 700usize;
@@ -182,26 +214,29 @@ fn build_mdx_stft_input(samples: &[f32]) -> (Vec<f32>, f32) {
     for t in 0..DIM_T {
         let offset = t * HOP;
         for i in 0..N_FFT {
-            let s = padded.get(offset + i).copied().unwrap_or(0.0);
-            buf[i] = Complex32::new(s * hann[i], 0.0);
+            let s = scratch.padded.get(offset + i).copied().unwrap_or(0.0);
+            scratch.buf[i] = Complex32::new(s * hann[i], 0.0);
         }
-        fft.process(&mut buf);
+        fft.process(&mut scratch.buf);
 
         for f in 0..DIM_F {
-            let c = buf[f];
+            let c = scratch.buf[f];
             let idx = f * DIM_T + t;
-            data[idx] = c.re;
-            data[stride + idx] = c.im;
-            data[2 * stride + idx] = c.re;
-            data[3 * stride + idx] = c.im;
+            scratch.data[idx] = c.re;
+            scratch.data[stride + idx] = c.im;
+            scratch.data[2 * stride + idx] = c.re;
+            scratch.data[3 * stride + idx] = c.im;
+            let e = (c.re * c.re + c.im * c.im) as f64;
+            total_energy += e;
             if (bin_start..bin_end).contains(&f) {
-                total_energy += (c.re * c.re + c.im * c.im) as f64;
+                vocal_energy += e;
             }
         }
     }
 
-    let input_rms = (total_energy / (DIM_T * (bin_end - bin_start)) as f64).sqrt() as f32;
-    (data, input_rms)
+    let input_rms = (vocal_energy / (DIM_T * (bin_end - bin_start)) as f64).sqrt() as f32;
+    let vocal_band_frac = (vocal_energy / total_energy.max(1e-12)) as f32;
+    (input_rms, vocal_band_frac)
 }
 
 fn resample_to_44k(samples: &[f32], src_rate: u32) -> Vec<f32> {

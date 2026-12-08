@@ -91,7 +91,7 @@ pub fn analyze_fast(path: &Path) -> Result<AudioAnalysis, String> {
     })
 }
 
-/// Decode a ~15s mono slice from the track on demand for ONNX vocal detection,
+/// Decode a ~7s mono slice from the track on demand for ONNX vocal detection,
 /// seeking directly to ~1/3 of the track when possible so long files aren't decoded in full.
 pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
     let file = File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
@@ -119,7 +119,7 @@ pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
     let sample_rate = codec_params.sample_rate.unwrap_or(44_100);
-    let vocal_len = (sample_rate as usize).saturating_mul(15);
+    let vocal_len = (sample_rate as usize).saturating_mul(7);
 
     let mut seeked = false;
     if let Some(n_frames) = codec_params.n_frames {
@@ -144,13 +144,13 @@ pub fn decode_vocal_slice(path: &Path) -> Result<(Vec<f32>, u32), String> {
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Failed to create decoder: {e}"))?;
 
-    // If we couldn't seek, cap decoding at ~25s so long files remain bounded.
+    // If we couldn't seek, cap decoding at ~14s so long files remain bounded.
     let max_decode = if seeked {
         vocal_len
     } else {
-        (sample_rate as usize).saturating_mul(25)
+        (sample_rate as usize).saturating_mul(14)
     };
-    let mut mono = Vec::with_capacity(max_decode.min(44_100 * 25));
+    let mut mono = Vec::with_capacity(max_decode.min(44_100 * 14));
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     while mono.len() < max_decode {
