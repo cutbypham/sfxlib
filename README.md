@@ -19,6 +19,12 @@ A fast, offline Windows sound & sample library browser built with Rust (`eframe`
 - **Keyboard Navigation**: `Tab` switches between `FOLDERS` and the sample list, `hjkl` / arrow keys navigate & seek `±5s`, `Ctrl+F` focuses search, `Space` toggles Play/Pause, `F5` refreshes.
 - **Live Folder Watcher & Disk Cache**: Watches your library folder for new files and caches everything in `%LOCALAPPDATA%\SoundBrowser\`.
 
+## Install (Windows)
+
+Download from [**GitHub Releases**](https://github.com/cutbypham/sfxlib/releases):
+- **Installer (recommended):** `sfxlib-v*-windows-x64-setup.exe` — installs to `%LOCALAPPDATA%\Programs\sfxlib` (no admin required) with Start Menu & optional Desktop shortcuts.
+- **Portable:** `sfxlib-v*-windows-x64-portable.zip` — unzip anywhere and run `sfxlib.exe`.
+
 ## Building on Windows
 
 1. Install **Visual Studio Build Tools** (C++ workload) and **Rust**:
