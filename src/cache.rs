@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::analysis::{AudioAnalysis, DetectedNote};
+use crate::audio::analysis::{quantize_peak, AudioAnalysis, DetectedNote};
 
 fn default_true() -> bool {
     true
@@ -90,16 +90,6 @@ struct LegacyCachedSample {
     has_vocal: Option<bool>,
 }
 
-#[inline]
-fn quantize_peak(v: f32) -> i8 {
-    (v.clamp(-1.0, 1.0) * 127.0).round() as i8
-}
-
-#[inline]
-fn dequantize_peak(v: i8) -> f32 {
-    v as f32 / 127.0
-}
-
 impl CachedSample {
     pub fn from_analysis(modified_ts: i64, analysis: &AudioAnalysis) -> Self {
         Self {
@@ -109,11 +99,7 @@ impl CachedSample {
             bpm: analysis.bpm,
             note_name: analysis.note.as_ref().map(|n| n.name.clone()),
             note_cents: analysis.note.as_ref().map(|n| n.cents),
-            waveform: analysis
-                .waveform
-                .iter()
-                .map(|&(mn, mx)| (quantize_peak(mn), quantize_peak(mx)))
-                .collect(),
+            waveform: analysis.waveform.clone(),
             has_vocal: analysis.has_vocal,
         }
     }
@@ -130,11 +116,7 @@ impl CachedSample {
             duration: Duration::from_nanos(self.duration_nanos.min(u64::MAX as u128) as u64),
             bpm: self.bpm,
             note,
-            waveform: self
-                .waveform
-                .iter()
-                .map(|&(mn, mx)| (dequantize_peak(mn), dequantize_peak(mx)))
-                .collect(),
+            waveform: self.waveform.clone(),
             has_vocal: self.has_vocal,
         }
     }
@@ -176,6 +158,7 @@ pub fn load_waveform_cache() -> HashMap<String, CachedSample> {
     let bin_path = dir.join("waveform_cache.bin");
     if let Ok(file) = File::open(&bin_path) {
         if let Ok(cache) = bincode::deserialize_from(BufReader::new(file)) {
+            let _ = fs::remove_file(dir.join("waveform_cache.json"));
             return cache;
         }
     }

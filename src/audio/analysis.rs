@@ -22,8 +22,8 @@ pub struct AudioAnalysis {
     pub duration: Duration,
     pub bpm: Option<f32>,
     pub note: Option<DetectedNote>,
-    /// Normalized `(min, max)` pairs in `[-1.0, 1.0]` for waveform rendering.
-    pub waveform: Vec<(f32, f32)>,
+    /// Quantized `(min, max)` pairs in `[-127, 127]` for compact waveform rendering.
+    pub waveform: Vec<(i8, i8)>,
     pub has_vocal: Option<bool>,
 }
 
@@ -338,7 +338,15 @@ fn decode_mono(path: &Path) -> Result<(Vec<f32>, u32, Duration), String> {
     Ok((mono, sample_rate, duration))
 }
 
-fn compute_waveform(samples: &[f32], buckets: usize) -> Vec<(f32, f32)> {
+pub fn quantize_peak(v: f32) -> i8 {
+    (v.clamp(-1.0, 1.0) * 127.0).round() as i8
+}
+
+pub fn dequantize_peak(v: i8) -> f32 {
+    (v as f32) / 127.0
+}
+
+fn compute_waveform(samples: &[f32], buckets: usize) -> Vec<(i8, i8)> {
     if samples.is_empty() || buckets == 0 {
         return Vec::new();
     }
@@ -364,7 +372,7 @@ fn compute_waveform(samples: &[f32], buckets: usize) -> Vec<(f32, f32)> {
                 max_val = s;
             }
         }
-        peaks.push((min_val.clamp(-1.0, 1.0), max_val.clamp(-1.0, 1.0)));
+        peaks.push((quantize_peak(min_val), quantize_peak(max_val)));
     }
 
     peaks

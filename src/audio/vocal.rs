@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ort::ep::DirectML;
@@ -14,7 +15,8 @@ const DIM_T: usize = 256;
 // 256 frames * 1024 hop = 262,144 samples (~5.94s at 44.1 kHz)
 const CHUNK_SAMPLES: usize = DIM_T * HOP;
 
-static MDX_SESSION: OnceLock<Option<Mutex<Session>>> = OnceLock::new();
+static MDX_SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static MDX_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 static MDX_STFT_CACHE: OnceLock<(Arc<dyn RealToComplex<f32>>, Vec<f32>)> = OnceLock::new();
 
 struct StftScratch {
@@ -25,20 +27,34 @@ struct StftScratch {
     data: Vec<f32>,
 }
 
-static STFT_SCRATCH: OnceLock<Mutex<StftScratch>> = OnceLock::new();
+static STFT_SCRATCH: Mutex<Option<StftScratch>> = Mutex::new(None);
 
-fn get_stft_scratch() -> &'static Mutex<StftScratch> {
-    STFT_SCRATCH.get_or_init(|| {
-        let (fft, _) = get_stft_resources();
-        let pad = N_FFT / 2;
-        Mutex::new(StftScratch {
-            padded: vec![0.0_f32; CHUNK_SAMPLES + 2 * pad],
-            in_buf: fft.make_input_vec(),
-            out_buf: fft.make_output_vec(),
-            fft_scratch: fft.make_scratch_vec(),
-            data: vec![0.0_f32; 4 * DIM_F * DIM_T],
-        })
-    })
+fn create_stft_scratch() -> StftScratch {
+    let (fft, _) = get_stft_resources();
+    let pad = N_FFT / 2;
+    StftScratch {
+        padded: vec![0.0_f32; CHUNK_SAMPLES + 2 * pad],
+        in_buf: fft.make_input_vec(),
+        out_buf: fft.make_output_vec(),
+        fft_scratch: fft.make_scratch_vec(),
+        data: vec![0.0_f32; 4 * DIM_F * DIM_T],
+    }
+}
+
+pub fn is_session_loaded() -> bool {
+    MDX_SESSION
+        .try_lock()
+        .is_ok_and(|guard| guard.is_some())
+}
+
+pub fn unload_session() {
+    if let Ok(mut guard) = MDX_SESSION.lock() {
+        *guard = None;
+    }
+    if let Ok(mut scratch) = STFT_SCRATCH.lock() {
+        *scratch = None;
+    }
+    MDX_LOAD_FAILED.store(false, Ordering::Relaxed);
 }
 
 fn get_stft_resources() -> &'static (Arc<dyn RealToComplex<f32>>, Vec<f32>) {
@@ -68,25 +84,20 @@ fn find_model_path() -> Option<PathBuf> {
     candidates.into_iter().flatten().find(|p| p.exists())
 }
 
-fn get_session() -> Option<&'static Mutex<Session>> {
-    MDX_SESSION
-        .get_or_init(|| {
-            let model_path = find_model_path()?;
-            let env = ort::init().with_name("sound-browser").build().ok()?;
-            let threads = std::thread::available_parallelism()
-                .map(|n| (n.get() / 2).clamp(2, 6))
-                .unwrap_or(2);
-            Session::builder(&env)
-                .ok()?
-                .with_execution_providers([DirectML::default().build()])
-                .ok()?
-                .with_intra_threads(threads)
-                .ok()?
-                .commit_from_file(&model_path)
-                .ok()
-                .map(Mutex::new)
-        })
-        .as_ref()
+fn build_session() -> Option<Session> {
+    let model_path = find_model_path()?;
+    let env = ort::init().with_name("sound-browser").build().ok()?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(2);
+    Session::builder(&env)
+        .ok()?
+        .with_execution_providers([DirectML::default().build()])
+        .ok()?
+        .with_intra_threads(threads)
+        .ok()?
+        .commit_from_file(&model_path)
+        .ok()
 }
 
 fn contains_token(haystack: &str, token: &str) -> bool {
@@ -139,9 +150,9 @@ fn detect_vocal_audio(_path: &Path, samples: &[f32], sample_rate: u32) -> bool {
         return false;
     }
 
-    let Some(session_mutex) = get_session() else {
+    if MDX_LOAD_FAILED.load(Ordering::Relaxed) {
         return false;
-    };
+    }
 
     // Resample to 44.1 kHz if needed (MDX-Net is trained at 44.1 kHz).
     let pcm_44k = resample_to_44k(samples, sample_rate);
@@ -153,10 +164,11 @@ fn detect_vocal_audio(_path: &Path, samples: &[f32], sample_rate: u32) -> bool {
     let start = (pcm_44k.len() - CHUNK_SAMPLES) / 2;
     let window = &pcm_44k[start..start + CHUNK_SAMPLES];
 
-    let Ok(mut scratch) = get_stft_scratch().lock() else {
+    let Ok(mut scratch_guard) = STFT_SCRATCH.lock() else {
         return false;
     };
-    let (input_rms, vocal_band_frac) = build_mdx_stft_input(window, &mut scratch);
+    let scratch = scratch_guard.get_or_insert_with(create_stft_scratch);
+    let (input_rms, vocal_band_frac) = build_mdx_stft_input(window, scratch);
     if input_rms < 1e-4 || vocal_band_frac < 0.02 {
         return false;
     }
@@ -167,7 +179,19 @@ fn detect_vocal_audio(_path: &Path, samples: &[f32], sample_rate: u32) -> bool {
         return false;
     };
 
-    let Ok(mut session) = session_mutex.lock() else {
+    let Ok(mut session_guard) = MDX_SESSION.lock() else {
+        return false;
+    };
+    if session_guard.is_none() {
+        match build_session() {
+            Some(s) => *session_guard = Some(s),
+            None => {
+                MDX_LOAD_FAILED.store(true, Ordering::Relaxed);
+                return false;
+            }
+        }
+    }
+    let Some(session) = session_guard.as_mut() else {
         return false;
     };
 

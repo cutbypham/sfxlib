@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use crossbeam_channel::{Receiver, Sender};
@@ -12,7 +13,9 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use walkdir::WalkDir;
 
 use crate::audio::analysis::{analyze_fast, decode_vocal_slices, AudioAnalysis};
-use crate::audio::vocal::{detect_vocal_slices, vocal_hint_from_path};
+use crate::audio::vocal::{
+    detect_vocal_slices, is_session_loaded, unload_session, vocal_hint_from_path,
+};
 use crate::cache::{load_waveform_cache, CachedSample, ANALYSIS_VERSION};
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aiff", "aif", "m4a", "aac"];
@@ -141,6 +144,14 @@ impl LibraryScanner {
         let (tx, rx) = crossbeam_channel::unbounded();
         let generation = Arc::new(AtomicU64::new(0));
         let queue = Arc::new((Mutex::new(ScanQueue::default()), Condvar::new()));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+
+        struct WorkerGuard(Arc<AtomicUsize>);
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
 
         // Spawn worker threads (scaled to CPU cores, clamped to 2..=8):
         // 1. Drain `high_fast` (selected track waveform/BPM/Note/Length)
@@ -153,6 +164,7 @@ impl LibraryScanner {
         for _ in 0..workers {
             let queue = Arc::clone(&queue);
             let active_gen = Arc::clone(&generation);
+            let active_workers = Arc::clone(&active_workers);
             let tx = tx.clone();
             thread::spawn(move || loop {
                 let job = {
@@ -160,6 +172,7 @@ impl LibraryScanner {
                     let mut q = lock.lock().unwrap();
                     loop {
                         if let Some((gen, id, path)) = q.high_fast.pop_front() {
+                            active_workers.fetch_add(1, Ordering::AcqRel);
                             break ScanJob::Fast {
                                 gen,
                                 id,
@@ -168,6 +181,7 @@ impl LibraryScanner {
                             };
                         }
                         if let Some((gen, id, path)) = q.normal_fast.pop_front() {
+                            active_workers.fetch_add(1, Ordering::AcqRel);
                             break ScanJob::Fast {
                                 gen,
                                 id,
@@ -176,14 +190,34 @@ impl LibraryScanner {
                             };
                         }
                         if let Some((gen, id, path)) = q.high_vocal.pop_front() {
+                            active_workers.fetch_add(1, Ordering::AcqRel);
                             break ScanJob::Vocal { gen, id, path };
                         }
                         if let Some((gen, id, path)) = q.normal_vocal.pop_front() {
+                            active_workers.fetch_add(1, Ordering::AcqRel);
                             break ScanJob::Vocal { gen, id, path };
                         }
-                        q = cvar.wait(q).unwrap();
+                        if is_session_loaded() && active_workers.load(Ordering::Acquire) == 0 {
+                            let (next_q, wait_res) =
+                                cvar.wait_timeout(q, Duration::from_secs(2)).unwrap();
+                            q = next_q;
+                            if wait_res.timed_out()
+                                && q.high_fast.is_empty()
+                                && q.normal_fast.is_empty()
+                                && q.high_vocal.is_empty()
+                                && q.normal_vocal.is_empty()
+                                && active_workers.load(Ordering::Acquire) == 0
+                            {
+                                drop(q);
+                                unload_session();
+                                q = lock.lock().unwrap();
+                            }
+                        } else {
+                            q = cvar.wait(q).unwrap();
+                        }
                     }
                 };
+                let _worker_guard = WorkerGuard(Arc::clone(&active_workers));
 
                 match job {
                     ScanJob::Fast {

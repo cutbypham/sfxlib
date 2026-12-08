@@ -10,6 +10,7 @@ use egui_extras::{Column, TableBuilder};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::audio::analysis::format_duration;
+use crate::audio::analysis::dequantize_peak;
 use crate::audio::player::AudioPlayer;
 use crate::cache::{
     load_config, load_waveform_cache, save_config, save_waveform_cache, save_waveform_cache_async,
@@ -1454,16 +1455,20 @@ impl SoundBrowserApp {
 
                     // Decimate 2400 peaks down to the widget's pixel width so we don't
                     // tessellate redundant sub-pixel geometry every frame.
-                    let mut downsampled = Vec::with_capacity(target_cols);
+                    let mut downsampled: Vec<(f32, f32)> = Vec::with_capacity(target_cols);
                     if target_cols == peaks.len() {
-                        downsampled.extend_from_slice(peaks);
+                        downsampled.extend(
+                            peaks
+                                .iter()
+                                .map(|&(mn, mx)| (dequantize_peak(mn), dequantize_peak(mx))),
+                        );
                     } else {
                         for i in 0..target_cols {
                             let start = ((i as f32) * step) as usize;
                             let end = (((i + 1) as f32) * step).ceil() as usize;
                             let end = end.min(peaks.len()).max(start + 1);
-                            let mut min_v = f32::INFINITY;
-                            let mut max_v = f32::NEG_INFINITY;
+                            let mut min_v = i8::MAX;
+                            let mut max_v = i8::MIN;
                             for &(mn, mx) in &peaks[start..end] {
                                 if mn < min_v {
                                     min_v = mn;
@@ -1472,7 +1477,7 @@ impl SoundBrowserApp {
                                     max_v = mx;
                                 }
                             }
-                            downsampled.push((min_v, max_v));
+                            downsampled.push((dequantize_peak(min_v), dequantize_peak(max_v)));
                         }
                     }
 
@@ -2623,7 +2628,7 @@ impl eframe::App for SoundBrowserApp {
 fn draw_mini_waveform_cell(
     ui: &mut egui::Ui,
     width: f32,
-    peaks: &[(f32, f32)],
+    peaks: &[(i8, i8)],
     progress: Option<f32>,
 ) -> Option<f32> {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
@@ -2650,10 +2655,11 @@ fn draw_mini_waveform_cell(
         let start = ((i as f32) * bucket_step) as usize;
         let end = (((i + 1) as f32) * bucket_step).ceil() as usize;
         let end = end.min(peaks.len()).max(start + 1);
-        let mut amp = 0.0_f32;
+        let mut amp_q = 0_u8;
         for &(mn, mx) in &peaks[start..end] {
-            amp = amp.max(mn.abs()).max(mx.abs());
+            amp_q = amp_q.max(mn.unsigned_abs()).max(mx.unsigned_abs());
         }
+        let amp = amp_q as f32 / 127.0;
         let h = (amp.clamp(0.05, 1.0) * half_h).max(1.2);
         let t = i as f32 / (num_bars - 1).max(1) as f32;
         let x = rect.left() + pad_x + (i as f32) * (inner_w / num_bars as f32);
@@ -3149,10 +3155,6 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
         ("win_tahoma", "tahoma.ttf"),
         ("win_segoeui", "segoeui.ttf"),
         ("win_seguisym", "seguisym.ttf"),
-        ("win_yugoth", "YuGothR.ttc"),
-        ("win_msyh", "msyh.ttc"),
-        ("win_malgun", "malgun.ttf"),
-        ("win_seguiemj", "seguiemj.ttf"),
         ("win_consola", "consola.ttf"),
     ] {
         load_font(key, file);
@@ -3167,30 +3169,22 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
             "win_tahoma",
             "win_segoeui",
             "win_seguisym",
-            "win_yugoth",
-            "win_msyh",
-            "win_malgun",
         ] {
             if fonts.font_data.contains_key(key) {
                 ordered.push(key.to_owned());
             }
         }
         ordered.extend(prop.drain(..));
-        if fonts.font_data.contains_key("win_seguiemj") {
-            ordered.push("win_seguiemj".to_owned());
-        }
         *prop = ordered;
     }
 
     let mut mono_ordered: Vec<String> = Vec::new();
     for key in [
         "win_consola",
-        "win_segoeui",
+        "win_seguisb",
         "win_tahoma",
+        "win_segoeui",
         "win_seguisym",
-        "win_yugoth",
-        "win_msyh",
-        "win_malgun",
     ] {
         if fonts.font_data.contains_key(key) {
             mono_ordered.push(key.to_owned());
@@ -3199,9 +3193,6 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
 
     if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
         mono_ordered.extend(mono.drain(..));
-        if fonts.font_data.contains_key("win_seguiemj") {
-            mono_ordered.push("win_seguiemj".to_owned());
-        }
         *mono = mono_ordered;
     }
 
