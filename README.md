@@ -1,4 +1,4 @@
-# sfxlib
+# <img src="assets/sfxlib.png" width="36" align="center" alt="sfxlib logo"> sfxlib
 
 > *Find the sound. Drop the sound. Move on.*
 >
