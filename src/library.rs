@@ -13,7 +13,7 @@ use walkdir::WalkDir;
 
 use crate::audio::analysis::{analyze_fast, decode_vocal_slice, AudioAnalysis};
 use crate::audio::vocal::detect_vocal;
-use crate::cache::{load_waveform_cache, ANALYSIS_VERSION};
+use crate::cache::{load_waveform_cache, CachedSample, ANALYSIS_VERSION};
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg", "aiff", "aif", "m4a", "aac"];
 
@@ -258,7 +258,11 @@ impl LibraryScanner {
         }
     }
 
-    pub fn scan_directory(&self, root: PathBuf) -> u64 {
+    pub fn scan_directory(
+        &self,
+        root: PathBuf,
+        cache_override: Option<std::collections::HashMap<String, CachedSample>>,
+    ) -> u64 {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let active_gen = Arc::clone(&self.generation);
         let queue = Arc::clone(&self.queue);
@@ -273,9 +277,10 @@ impl LibraryScanner {
         }
 
         thread::spawn(move || {
-            let disk_cache = load_waveform_cache();
+            let disk_cache = cache_override.unwrap_or_else(load_waveform_cache);
             let mut entries = Vec::new();
             let mut jobs = Vec::new();
+            let mut vocal_jobs = Vec::new();
             let lib_name = root
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -336,7 +341,11 @@ impl LibraryScanner {
                     .map(|c| c.to_analysis());
 
                 let id = entries.len();
-                if cached_analysis.is_none() {
+                if let Some(ref analysis) = cached_analysis {
+                    if analysis.has_vocal.is_none() {
+                        vocal_jobs.push((id, path.to_path_buf()));
+                    }
+                } else {
                     jobs.push((id, path.to_path_buf()));
                 }
                 folder_tree.insert(&folder);
@@ -368,6 +377,9 @@ impl LibraryScanner {
             if let Ok(mut q) = queue.0.lock() {
                 for (id, path) in jobs {
                     q.normal_fast.push_back((gen, id, path));
+                }
+                for (id, path) in vocal_jobs {
+                    q.normal_vocal.push_back((gen, id, path));
                 }
                 queue.1.notify_all();
             }

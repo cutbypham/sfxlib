@@ -257,13 +257,17 @@ impl SoundBrowserApp {
         self.library_root = Some(root.clone());
         self.save_app_config();
         self.start_watcher(&root);
-        self.active_generation = self.scanner.scan_directory(root);
+        self.active_generation = self
+            .scanner
+            .scan_directory(root, Some(self.waveform_cache.clone()));
     }
 
     fn rescan_current_library(&mut self) {
         if let Some(root) = self.library_root.clone() {
             self.pending_rescan_at = None;
-            self.active_generation = self.scanner.scan_directory(root);
+            self.active_generation = self
+                .scanner
+                .scan_directory(root, Some(self.waveform_cache.clone()));
         }
     }
 
@@ -371,16 +375,14 @@ impl SoundBrowserApp {
                         let was_pending = entry.analysis.is_none() && !entry.analysis_failed;
                         match result {
                             Ok(analysis) => {
-                                if analysis.has_vocal.is_some() {
-                                    let key = entry.path.to_string_lossy().into_owned();
-                                    self.waveform_cache.insert(
-                                        key,
-                                        CachedSample::from_analysis(entry.modified_ts, &analysis),
-                                    );
-                                    self.unsaved_cache_updates += 1;
-                                    if was_pending {
-                                        self.vocal_analyzed_count += 1;
-                                    }
+                                let key = entry.path.to_string_lossy().into_owned();
+                                self.waveform_cache.insert(
+                                    key,
+                                    CachedSample::from_analysis(entry.modified_ts, &analysis),
+                                );
+                                self.unsaved_cache_updates += 1;
+                                if analysis.has_vocal.is_some() && was_pending {
+                                    self.vocal_analyzed_count += 1;
                                 }
                                 entry.analysis = Some(analysis);
                             }
