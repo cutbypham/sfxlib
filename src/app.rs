@@ -83,6 +83,7 @@ pub struct SoundBrowserApp {
     entries: Vec<SampleEntry>,
     folder_tree: Option<FolderNode>,
     analyzed_count: usize,
+    vocal_analyzed_count: usize,
 
     folder_filter: Option<String>,
     favorites_only: bool,
@@ -155,6 +156,7 @@ impl SoundBrowserApp {
             entries: Vec::new(),
             folder_tree: None,
             analyzed_count: 0,
+            vocal_analyzed_count: 0,
             folder_filter: config.last_folder_filter,
             favorites_only: false,
             vocal_filter: VocalFilter::All,
@@ -249,6 +251,7 @@ impl SoundBrowserApp {
         }
         self.selected_entry_id = None;
         self.analyzed_count = 0;
+        self.vocal_analyzed_count = 0;
         self.status_error = None;
         self.pending_rescan_at = None;
         self.library_root = Some(root.clone());
@@ -347,6 +350,13 @@ impl SoundBrowserApp {
                 } if generation == self.active_generation => {
                     self.library_root = Some(root);
                     self.analyzed_count = entries.iter().filter(|e| e.analysis.is_some()).count();
+                    self.vocal_analyzed_count = entries
+                        .iter()
+                        .filter(|e| {
+                            e.analysis_failed
+                                || e.analysis.as_ref().is_some_and(|a| a.has_vocal.is_some())
+                        })
+                        .count();
                     self.entries = entries;
                     self.folder_tree = Some(folder_tree);
                     self.recompute_filter();
@@ -368,10 +378,18 @@ impl SoundBrowserApp {
                                         CachedSample::from_analysis(entry.modified_ts, &analysis),
                                     );
                                     self.unsaved_cache_updates += 1;
+                                    if was_pending {
+                                        self.vocal_analyzed_count += 1;
+                                    }
                                 }
                                 entry.analysis = Some(analysis);
                             }
-                            Err(_) => entry.analysis_failed = true,
+                            Err(_) => {
+                                entry.analysis_failed = true;
+                                if was_pending {
+                                    self.vocal_analyzed_count += 1;
+                                }
+                            }
                         }
                         if was_pending {
                             self.analyzed_count += 1;
@@ -390,7 +408,11 @@ impl SoundBrowserApp {
                 } if generation == self.active_generation => {
                     if let Some(entry) = self.entries.get_mut(id) {
                         if let Some(analysis) = &mut entry.analysis {
+                            let was_vocal_pending = analysis.has_vocal.is_none();
                             analysis.has_vocal = Some(has_vocal);
+                            if was_vocal_pending {
+                                self.vocal_analyzed_count += 1;
+                            }
                             let key = entry.path.to_string_lossy().into_owned();
                             self.waveform_cache.insert(
                                 key,
@@ -1438,6 +1460,18 @@ impl SoundBrowserApp {
                             .small()
                             .color(Color32::from_gray(180)),
                         );
+                    } else if !self.entries.is_empty()
+                        && self.vocal_analyzed_count < self.entries.len()
+                    {
+                        ui.label(
+                            RichText::new(format!(
+                                "Analyzing Vocal/Inst: {} / {}",
+                                self.vocal_analyzed_count,
+                                self.entries.len()
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(185, 165, 235)),
+                        );
                     } else {
                         ui.label(RichText::new("Ready").small().color(Color32::from_gray(160)));
                     }
@@ -1961,6 +1995,7 @@ impl eframe::App for SoundBrowserApp {
         if self.player.is_playing()
             || updated
             || self.analyzed_count < self.entries.len()
+            || self.vocal_analyzed_count < self.entries.len()
             || self.pending_rescan_at.is_some()
             || self.move_toast.is_some()
         {

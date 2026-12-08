@@ -220,18 +220,21 @@ impl LibraryScanner {
                         if active_gen.load(Ordering::Relaxed) != gen {
                             continue;
                         }
-                        if let Ok((vocal_slice, sample_rate)) = decode_vocal_slice(&path) {
-                            if active_gen.load(Ordering::Relaxed) != gen {
-                                continue;
+                        let has_vocal = match decode_vocal_slice(&path) {
+                            Ok((vocal_slice, sample_rate)) => {
+                                if active_gen.load(Ordering::Relaxed) != gen {
+                                    continue;
+                                }
+                                detect_vocal(&path, &vocal_slice, sample_rate)
                             }
-                            let has_vocal = detect_vocal(&path, &vocal_slice, sample_rate);
-                            if active_gen.load(Ordering::Relaxed) == gen {
-                                let _ = tx.send(LibraryMessage::SampleVocalAnalyzed {
-                                    generation: gen,
-                                    id,
-                                    has_vocal,
-                                });
-                            }
+                            Err(_) => false,
+                        };
+                        if active_gen.load(Ordering::Relaxed) == gen {
+                            let _ = tx.send(LibraryMessage::SampleVocalAnalyzed {
+                                generation: gen,
+                                id,
+                                has_vocal,
+                            });
                         }
                     }
                 }
