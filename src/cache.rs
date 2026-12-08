@@ -35,6 +35,7 @@ pub struct AppConfig {
     pub path_col_width: Option<f32>,
     pub sort_col: Option<String>,
     pub sort_asc: Option<bool>,
+    pub ui_zoom: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -54,6 +55,7 @@ impl Default for AppConfig {
             path_col_width: None,
             sort_col: None,
             sort_asc: None,
+            ui_zoom: None,
         }
     }
 }

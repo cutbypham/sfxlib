@@ -136,6 +136,7 @@ pub struct SoundBrowserApp {
     auto_play: bool,
     auto_switch_resolve: bool,
     path_col_width: f32,
+    ui_zoom: f32,
     move_mode: bool,
     show_shortcuts: bool,
     show_no_library_popup: bool,
@@ -169,6 +170,7 @@ impl SoundBrowserApp {
         crate::apply_crisp_titlebar_icon(cc);
 
         configure_unicode_fonts(&cc.egui_ctx);
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(30, 30, 32);
@@ -181,6 +183,10 @@ impl SoundBrowserApp {
         let mut player = AudioPlayer::new();
         let status_error = player.init_error().map(ToString::to_string);
         let config = load_config();
+        let ui_zoom = config.ui_zoom.unwrap_or(1.0).clamp(0.6, 2.2);
+        if (ui_zoom - 1.0).abs() > 0.001 {
+            cc.egui_ctx.set_zoom_factor(ui_zoom);
+        }
         if let Some(vol) = config.volume {
             player.set_volume(vol);
         }
@@ -231,6 +237,7 @@ impl SoundBrowserApp {
             auto_play: config.auto_play,
             auto_switch_resolve: config.auto_switch_resolve,
             path_col_width: config.path_col_width.unwrap_or(360.0).max(220.0),
+            ui_zoom,
             move_mode: false,
             show_shortcuts: false,
             show_no_library_popup: false,
@@ -347,6 +354,7 @@ impl SoundBrowserApp {
             path_col_width: Some(self.path_col_width),
             sort_col: Some(self.sort_col.as_str().to_string()),
             sort_asc: Some(self.sort_asc),
+            ui_zoom: Some(self.ui_zoom),
         });
     }
 
@@ -884,7 +892,57 @@ impl SoundBrowserApp {
         self.selected_entry_id.and_then(|id| self.entries.get(id))
     }
 
+    fn handle_zoom(&mut self, ctx: &egui::Context) {
+        let mut zoom_delta: i32 = 0;
+        let mut reset_zoom = false;
+        ctx.input_mut(|i| {
+            if i.modifiers.ctrl {
+                if i.consume_key(egui::Modifiers::CTRL, egui::Key::Equals)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Plus)
+                    || i.consume_key(
+                        egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                        egui::Key::Equals,
+                    )
+                {
+                    zoom_delta += 1;
+                }
+                if i.consume_key(egui::Modifiers::CTRL, egui::Key::Minus) {
+                    zoom_delta -= 1;
+                }
+                if i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0) {
+                    reset_zoom = true;
+                }
+                let scroll_y = i.raw_scroll_delta.y;
+                if scroll_y.abs() > 0.0 {
+                    if scroll_y > 0.0 {
+                        zoom_delta += 1;
+                    } else {
+                        zoom_delta -= 1;
+                    }
+                    i.raw_scroll_delta = Vec2::ZERO;
+                    i.smooth_scroll_delta = Vec2::ZERO;
+                }
+            }
+        });
+        if reset_zoom {
+            if (self.ui_zoom - 1.0).abs() > 0.001 {
+                self.ui_zoom = 1.0;
+                ctx.set_zoom_factor(self.ui_zoom);
+                self.save_app_config();
+            }
+        } else if zoom_delta != 0 {
+            let next = ((self.ui_zoom + zoom_delta as f32 * 0.1) * 100.0).round() / 100.0;
+            let clamped = next.clamp(0.6, 2.2);
+            if (clamped - self.ui_zoom).abs() > 0.001 {
+                self.ui_zoom = clamped;
+                ctx.set_zoom_factor(self.ui_zoom);
+                self.save_app_config();
+            }
+        }
+    }
+
     fn handle_keyboard(&mut self, ctx: &egui::Context) -> bool {
+        self.handle_zoom(ctx);
         let search_id = egui::Id::new(SEARCH_INPUT_ID);
         let search_focused = ctx.memory(|m| m.has_focus(search_id));
         let tab = ctx.input_mut(|i| {
@@ -2511,6 +2569,7 @@ impl eframe::App for SoundBrowserApp {
                                         ("M / Esc", "Toggle / exit Move Mode"),
                                         ("Ctrl + Drag", "Drag track to a folder to move it"),
                                         ("Ctrl+Z", "Undo last folder move"),
+                                        ("Ctrl + Scroll / = / - / 0", "Zoom UI in / out / reset"),
                                         ("F5", "Refresh library"),
                                     ];
                                     for (key, desc) in rows {
