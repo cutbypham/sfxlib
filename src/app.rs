@@ -1212,10 +1212,6 @@ impl SoundBrowserApp {
                         }
                     }
 
-                    if ui.button("⏹ Stop").clicked() {
-                        self.player.stop();
-                    }
-
                     let mut looping = self.player.is_looping();
                     if ui.checkbox(&mut looping, "Loop").changed() {
                         self.player.set_looping(looping);
