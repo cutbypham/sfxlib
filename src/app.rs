@@ -13,8 +13,8 @@ use crate::audio::analysis::format_duration;
 use crate::audio::analysis::dequantize_peak;
 use crate::audio::player::AudioPlayer;
 use crate::cache::{
-    load_config, load_waveform_cache, save_config, save_waveform_cache, save_waveform_cache_async,
-    AppConfig, CachedSample,
+    load_config, load_waveform_cache, save_config, save_waveform_cache,
+    save_waveform_cache_deltas_async, seed_waveform_cache_saver, AppConfig, CachedSample,
 };
 use crate::drag_drop::start_file_drag;
 use crate::library::{
@@ -148,7 +148,9 @@ pub struct SoundBrowserApp {
     search_expanded_folders: HashSet<String>,
     vocal_overrides: HashMap<String, bool>,
     waveform_cache: HashMap<String, CachedSample>,
-    unsaved_cache_updates: usize,
+    pending_cache_deltas: Vec<(String, CachedSample)>,
+    cache_dirty: bool,
+    cached_waveform_decimated: Option<(u64, usize, usize, Vec<(f32, f32)>)>,
 
     _watcher: Option<RecommendedWatcher>,
     watcher_rx: Option<Receiver<()>>,
@@ -193,6 +195,7 @@ impl SoundBrowserApp {
         }
         player.set_looping(config.looping);
         let waveform_cache = load_waveform_cache();
+        seed_waveform_cache_saver(waveform_cache.clone());
 
         let (update_tx, update_rx) = crossbeam_channel::unbounded();
         check_for_updates(update_tx.clone(), cc.egui_ctx.clone());
@@ -248,7 +251,9 @@ impl SoundBrowserApp {
             search_expanded_folders: HashSet::new(),
             vocal_overrides: config.vocal_overrides,
             waveform_cache,
-            unsaved_cache_updates: 0,
+            pending_cache_deltas: Vec::new(),
+            cache_dirty: false,
+            cached_waveform_decimated: None,
             _watcher: None,
             watcher_rx: None,
             pending_rescan_at: None,
@@ -540,11 +545,11 @@ impl SoundBrowserApp {
                         let was_pending = entry.analysis.is_none() && !entry.analysis_failed;
                         match result {
                             Ok(analysis) => {
-                                self.waveform_cache.insert(
-                                    entry.path_key.clone(),
-                                    CachedSample::from_analysis(entry.modified_ts, &analysis),
-                                );
-                                self.unsaved_cache_updates += 1;
+                                let cached = CachedSample::from_analysis(entry.modified_ts, &analysis);
+                                self.waveform_cache.insert(entry.path_key.clone(), cached.clone());
+                                self.pending_cache_deltas
+                                    .push((entry.path_key.clone(), cached));
+                                self.cache_dirty = true;
                                 if analysis.has_vocal.is_some() && was_pending {
                                     self.vocal_analyzed_count += 1;
                                 }
@@ -562,9 +567,9 @@ impl SoundBrowserApp {
                         }
                         changed = true;
                     }
-                    if self.unsaved_cache_updates >= 50 {
-                        save_waveform_cache_async(self.waveform_cache.clone());
-                        self.unsaved_cache_updates = 0;
+                    if self.pending_cache_deltas.len() >= 50 {
+                        let deltas = std::mem::take(&mut self.pending_cache_deltas);
+                        save_waveform_cache_deltas_async(deltas);
                     }
                 }
                 LibraryMessage::SampleVocalAnalyzed {
@@ -579,17 +584,17 @@ impl SoundBrowserApp {
                             if was_vocal_pending {
                                 self.vocal_analyzed_count += 1;
                             }
-                            self.waveform_cache.insert(
-                                entry.path_key.clone(),
-                                CachedSample::from_analysis(entry.modified_ts, analysis),
-                            );
-                            self.unsaved_cache_updates += 1;
+                            let cached = CachedSample::from_analysis(entry.modified_ts, analysis);
+                            self.waveform_cache.insert(entry.path_key.clone(), cached.clone());
+                            self.pending_cache_deltas
+                                .push((entry.path_key.clone(), cached));
+                            self.cache_dirty = true;
                             changed = true;
                         }
                     }
-                    if self.unsaved_cache_updates >= 50 {
-                        save_waveform_cache_async(self.waveform_cache.clone());
-                        self.unsaved_cache_updates = 0;
+                    if self.pending_cache_deltas.len() >= 50 {
+                        let deltas = std::mem::take(&mut self.pending_cache_deltas);
+                        save_waveform_cache_deltas_async(deltas);
                     }
                 }
                 _ => {}
@@ -762,7 +767,7 @@ impl SoundBrowserApp {
                     let va = entry_has_vocal(ea, vocal_overrides).unwrap_or(false);
                     let vb = entry_has_vocal(eb, vocal_overrides).unwrap_or(false);
                     vb.cmp(&va)
-                        .then_with(|| ea.file_name.to_lowercase().cmp(&eb.file_name.to_lowercase()))
+                        .then_with(|| ea.file_name_lower.cmp(&eb.file_name_lower))
                 }
                 SortColumn::Modified => ea.modified_ts.cmp(&eb.modified_ts),
             };
@@ -800,7 +805,7 @@ impl SoundBrowserApp {
                 let new_key = dest_path.to_string_lossy().into_owned();
                 if let Some(cached) = self.waveform_cache.remove(&old_key) {
                     self.waveform_cache.insert(new_key.clone(), cached);
-                    self.unsaved_cache_updates += 1;
+                    self.cache_dirty = true;
                 }
                 if self.favorites.remove(&old_key) {
                     self.favorites.insert(new_key);
@@ -854,7 +859,7 @@ impl SoundBrowserApp {
                 let new_key = rec.from.to_string_lossy().into_owned();
                 if let Some(cached) = self.waveform_cache.remove(&old_key) {
                     self.waveform_cache.insert(new_key.clone(), cached);
-                    self.unsaved_cache_updates += 1;
+                    self.cache_dirty = true;
                 }
                 if self.favorites.remove(&old_key) {
                     self.favorites.insert(new_key);
@@ -1423,195 +1428,212 @@ impl SoundBrowserApp {
             Stroke::new(1.2_f32, Color32::from_rgb(36, 56, 42)),
         );
 
-        let selected = self.selected_entry().cloned();
-        if let Some(entry) = selected {
-            let duration = entry
-                .analysis
-                .as_ref()
-                .map(|a| a.duration)
-                .unwrap_or(Duration::ZERO);
-            let is_current_playing = self
-                .player
-                .current_path()
-                .is_some_and(|p| p == entry.path);
+        let mut click_seek: Option<(PathBuf, Duration)> = None;
+        let mut drag_action: Option<(usize, PathBuf, String, bool)> = None;
 
-            let progress = if is_current_playing && !duration.is_zero() {
-                let pos = self.player.position().as_secs_f32();
-                (pos / duration.as_secs_f32()).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+        if let Some(entry_id) = self.selected_entry_id {
+            if let Some(entry) = self.entries.get(entry_id) {
+                let duration = entry
+                    .analysis
+                    .as_ref()
+                    .map(|a| a.duration)
+                    .unwrap_or(Duration::ZERO);
+                let is_current_playing = self
+                    .player
+                    .current_path()
+                    .is_some_and(|p| p == entry.path);
 
-            if let Some(analysis) = &entry.analysis {
-                let peaks = &analysis.waveform;
-                if peaks.len() >= 2 {
-                    let ch_half_h = (rect.height() * 0.22).max(1.0);
-                    let w = rect.width();
-                    let target_cols = (w.ceil() as usize).clamp(2, peaks.len());
-                    let step = peaks.len() as f32 / target_cols as f32;
-                    let fill_color = Color32::from_rgb(218, 240, 224);
-                    let played_fill = Color32::from_rgb(238, 250, 240);
-                    let outline_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 78, 56));
+                let progress = if is_current_playing && !duration.is_zero() {
+                    let pos = self.player.position().as_secs_f32();
+                    (pos / duration.as_secs_f32()).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
 
-                    // Decimate 2400 peaks down to the widget's pixel width so we don't
-                    // tessellate redundant sub-pixel geometry every frame.
-                    let mut downsampled: Vec<(f32, f32)> = Vec::with_capacity(target_cols);
-                    if target_cols == peaks.len() {
-                        downsampled.extend(
-                            peaks
-                                .iter()
-                                .map(|&(mn, mx)| (dequantize_peak(mn), dequantize_peak(mx))),
+                if let Some(analysis) = &entry.analysis {
+                    let peaks = &analysis.waveform;
+                    if peaks.len() >= 2 {
+                        let ch_half_h = (rect.height() * 0.22).max(1.0);
+                        let w = rect.width();
+                        let target_cols = (w.ceil() as usize).clamp(2, peaks.len());
+                        let fill_color = Color32::from_rgb(218, 240, 224);
+                        let played_fill = Color32::from_rgb(238, 250, 240);
+                        let outline_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 78, 56));
+
+                        let cache_hit = self.cached_waveform_decimated.as_ref().is_some_and(
+                            |(gen, id, cols, _)| {
+                                *gen == self.active_generation
+                                    && *id == entry_id
+                                    && *cols == target_cols
+                            },
                         );
-                    } else {
-                        for i in 0..target_cols {
-                            let start = ((i as f32) * step) as usize;
-                            let end = (((i + 1) as f32) * step).ceil() as usize;
-                            let end = end.min(peaks.len()).max(start + 1);
-                            let mut min_v = i8::MAX;
-                            let mut max_v = i8::MIN;
-                            for &(mn, mx) in &peaks[start..end] {
-                                if mn < min_v {
-                                    min_v = mn;
-                                }
-                                if mx > max_v {
-                                    max_v = mx;
+                        if !cache_hit {
+                            let step = peaks.len() as f32 / target_cols as f32;
+                            let mut downsampled: Vec<(f32, f32)> = Vec::with_capacity(target_cols);
+                            if target_cols == peaks.len() {
+                                downsampled.extend(
+                                    peaks
+                                        .iter()
+                                        .map(|&(mn, mx)| (dequantize_peak(mn), dequantize_peak(mx))),
+                                );
+                            } else {
+                                for i in 0..target_cols {
+                                    let start = ((i as f32) * step) as usize;
+                                    let end = (((i + 1) as f32) * step).ceil() as usize;
+                                    let end = end.min(peaks.len()).max(start + 1);
+                                    let mut min_v = i8::MAX;
+                                    let mut max_v = i8::MIN;
+                                    for &(mn, mx) in &peaks[start..end] {
+                                        if mn < min_v {
+                                            min_v = mn;
+                                        }
+                                        if mx > max_v {
+                                            max_v = mx;
+                                        }
+                                    }
+                                    downsampled
+                                        .push((dequantize_peak(min_v), dequantize_peak(max_v)));
                                 }
                             }
-                            downsampled.push((dequantize_peak(min_v), dequantize_peak(max_v)));
+                            self.cached_waveform_decimated = Some((
+                                self.active_generation,
+                                entry_id,
+                                target_cols,
+                                downsampled,
+                            ));
+                        }
+
+                        if let Some((_, _, _, downsampled)) = &self.cached_waveform_decimated {
+                            let count = downsampled.len();
+                            for ch_center_y in [top_center_y, bot_center_y] {
+                                let mut mesh = egui::Mesh::default();
+                                let mut top_pts = Vec::with_capacity(count);
+                                let mut bot_pts = Vec::with_capacity(count);
+
+                                for (i, &(min_v, max_v)) in downsampled.iter().enumerate() {
+                                    let t = i as f32 / (count - 1) as f32;
+                                    let x = rect.left() + t * w;
+                                    let y_top = ch_center_y - max_v * ch_half_h;
+                                    let y_bot = (ch_center_y - min_v * ch_half_h).max(y_top + 0.8);
+                                    let pt_top = Pos2::new(x, y_top);
+                                    let pt_bot = Pos2::new(x, y_bot);
+                                    top_pts.push(pt_top);
+                                    bot_pts.push(pt_bot);
+
+                                    let c = if is_current_playing && t <= progress {
+                                        played_fill
+                                    } else {
+                                        fill_color
+                                    };
+                                    mesh.colored_vertex(pt_top, c);
+                                    mesh.colored_vertex(pt_bot, c);
+                                }
+
+                                for i in 0..(count as u32 - 1) {
+                                    let v = i * 2;
+                                    mesh.add_triangle(v, v + 1, v + 2);
+                                    mesh.add_triangle(v + 1, v + 3, v + 2);
+                                }
+
+                                painter.add(egui::Shape::mesh(mesh));
+                                painter.add(egui::Shape::line(top_pts, outline_stroke));
+                                painter.add(egui::Shape::line(bot_pts, outline_stroke));
+                            }
                         }
                     }
-
-                    let count = downsampled.len();
-                    for ch_center_y in [top_center_y, bot_center_y] {
-                        let mut mesh = egui::Mesh::default();
-                        let mut top_pts = Vec::with_capacity(count);
-                        let mut bot_pts = Vec::with_capacity(count);
-
-                        for (i, &(min_v, max_v)) in downsampled.iter().enumerate() {
-                            let t = i as f32 / (count - 1) as f32;
-                            let x = rect.left() + t * w;
-                            let y_top = ch_center_y - max_v * ch_half_h;
-                            let y_bot = (ch_center_y - min_v * ch_half_h).max(y_top + 0.8);
-                            let pt_top = Pos2::new(x, y_top);
-                            let pt_bot = Pos2::new(x, y_bot);
-                            top_pts.push(pt_top);
-                            bot_pts.push(pt_bot);
-
-                            let c = if is_current_playing && t <= progress {
-                                played_fill
-                            } else {
-                                fill_color
-                            };
-                            mesh.colored_vertex(pt_top, c);
-                            mesh.colored_vertex(pt_bot, c);
-                        }
-
-                        for i in 0..(count as u32 - 1) {
-                            let v = i * 2;
-                            mesh.add_triangle(v, v + 1, v + 2);
-                            mesh.add_triangle(v + 1, v + 3, v + 2);
-                        }
-
-                        painter.add(egui::Shape::mesh(mesh));
-                        painter.add(egui::Shape::line(top_pts, outline_stroke));
-                        painter.add(egui::Shape::line(bot_pts, outline_stroke));
-                    }
-                }
-            } else if entry.analysis_failed {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Could not decode waveform",
-                    egui::FontId::proportional(13.0),
-                    Color32::from_rgb(245, 190, 190),
-                );
-            } else {
-                painter.text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "Analyzing waveform...",
-                    egui::FontId::proportional(13.0),
-                    Color32::from_rgb(220, 240, 226),
-                );
-            }
-
-            // DaVinci Resolve red playhead line
-            if is_current_playing && (self.player.is_playing() || self.player.is_paused()) {
-                let px = rect.left() + progress * rect.width();
-                painter.line_segment(
-                    [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                    Stroke::new(3.0_f32, Color32::from_rgb(35, 35, 35)),
-                );
-                painter.line_segment(
-                    [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                    Stroke::new(1.6_f32, Color32::from_rgb(220, 52, 48)),
-                );
-            }
-
-            // Secondary hover playhead + timestamp when moving cursor over waveform
-            if response.hovered() {
-                if let Some(hover_pos) = response.hover_pos() {
-                    let hx = hover_pos.x.clamp(rect.left(), rect.right());
-                    painter.line_segment(
-                        [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
-                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                } else if entry.analysis_failed {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Could not decode waveform",
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(245, 190, 190),
                     );
-                    if !duration.is_zero() {
-                        let frac = ((hx - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                        let hover_time = Duration::from_secs_f32(duration.as_secs_f32() * frac);
-                        let time_str = format_duration(hover_time);
-                        let galley = painter.layout_no_wrap(
-                            time_str,
-                            egui::FontId::monospace(10.5),
-                            Color32::WHITE,
+                } else {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Analyzing waveform...",
+                        egui::FontId::proportional(13.0),
+                        Color32::from_rgb(220, 240, 226),
+                    );
+                }
+
+                // DaVinci Resolve red playhead line
+                if is_current_playing && (self.player.is_playing() || self.player.is_paused()) {
+                    let px = rect.left() + progress * rect.width();
+                    painter.line_segment(
+                        [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                        Stroke::new(3.0_f32, Color32::from_rgb(35, 35, 35)),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
+                        Stroke::new(1.6_f32, Color32::from_rgb(220, 52, 48)),
+                    );
+                }
+
+                // Secondary hover playhead + timestamp when moving cursor over waveform
+                if response.hovered() {
+                    if let Some(hover_pos) = response.hover_pos() {
+                        let hx = hover_pos.x.clamp(rect.left(), rect.right());
+                        painter.line_segment(
+                            [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
+                            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
                         );
-                        let pill_w = galley.size().x + 8.0;
-                        let pill_h = galley.size().y + 4.0;
-                        let tx = (hx + 6.0).min(rect.right() - pill_w - 4.0);
-                        let pill_rect = egui::Rect::from_min_size(
-                            Pos2::new(tx, rect.top() + 4.0),
-                            Vec2::new(pill_w, pill_h),
-                        );
-                        painter.rect_filled(
-                            pill_rect,
-                            2.5,
-                            Color32::from_rgba_unmultiplied(16, 24, 18, 210),
-                        );
-                        painter.galley(
-                            Pos2::new(tx + 4.0, rect.top() + 6.0),
-                            galley,
-                            Color32::WHITE,
-                        );
+                        if !duration.is_zero() {
+                            let frac = ((hx - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            let hover_time = Duration::from_secs_f32(duration.as_secs_f32() * frac);
+                            let time_str = format_duration(hover_time);
+                            let galley = painter.layout_no_wrap(
+                                time_str,
+                                egui::FontId::monospace(10.5),
+                                Color32::WHITE,
+                            );
+                            let pill_w = galley.size().x + 8.0;
+                            let pill_h = galley.size().y + 4.0;
+                            let tx = (hx + 6.0).min(rect.right() - pill_w - 4.0);
+                            let pill_rect = egui::Rect::from_min_size(
+                                Pos2::new(tx, rect.top() + 4.0),
+                                Vec2::new(pill_w, pill_h),
+                            );
+                            painter.rect_filled(
+                                pill_rect,
+                                2.5,
+                                Color32::from_rgba_unmultiplied(16, 24, 18, 210),
+                            );
+                            painter.galley(
+                                Pos2::new(tx + 4.0, rect.top() + 6.0),
+                                galley,
+                                Color32::WHITE,
+                            );
+                        }
                     }
                 }
-            }
 
-            // Click to seek (and restart playback if stopped/finished)
-            if response.clicked() && !duration.is_zero() {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                    let target = Duration::from_secs_f32(duration.as_secs_f32() * frac);
-                    let active_on_this = is_current_playing
-                        && (self.player.is_playing() || self.player.is_paused());
-                    if !active_on_this {
-                        let _ = self.player.play_file(&entry.path);
+                // Click to seek (and restart playback if stopped/finished)
+                if response.clicked() && !duration.is_zero() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let frac = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        let target = Duration::from_secs_f32(duration.as_secs_f32() * frac);
+                        let active_on_this = is_current_playing
+                            && (self.player.is_playing() || self.player.is_paused());
+                        if !active_on_this {
+                            click_seek = Some((entry.path.clone(), target));
+                        } else {
+                            self.player.seek(target);
+                        }
                     }
-                    self.player.seek(target);
                 }
-            }
 
-            // Drag waveform to drag-and-drop the selected track
-            if response.drag_started() {
-                self.player.stop();
-                let ctrl_held = ui.input(|i| i.modifiers.ctrl);
-                if self.move_mode || ctrl_held {
-                    self.internal_drag = Some((
+                // Drag waveform to drag-and-drop the selected track
+                if response.drag_started() {
+                    let ctrl_held = ui.input(|i| i.modifiers.ctrl);
+                    drag_action = Some((
                         entry.id,
                         entry.path.clone(),
                         entry.file_name.clone(),
+                        self.move_mode || ctrl_held,
                     ));
-                } else if let Err(e) = start_file_drag(&entry.path, self.auto_switch_resolve) {
-                    self.status_error = Some(e);
                 }
             }
         } else {
@@ -1622,6 +1644,19 @@ impl SoundBrowserApp {
                 egui::FontId::proportional(13.0),
                 Color32::from_rgb(215, 235, 220),
             );
+        }
+
+        if let Some((path, target)) = click_seek {
+            let _ = self.player.play_file(&path);
+            self.player.seek(target);
+        }
+        if let Some((id, path, file_name, is_internal)) = drag_action {
+            self.player.stop();
+            if is_internal {
+                self.internal_drag = Some((id, path, file_name));
+            } else if let Err(e) = start_file_drag(&path, self.auto_switch_resolve) {
+                self.status_error = Some(e);
+            }
         }
     }
 
@@ -2181,7 +2216,7 @@ impl SoundBrowserApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 if let Some(a) = &entry.analysis {
-                                                    if !a.waveform.is_empty() {
+                                                    if !a.mini_waveform.is_empty() {
                                                         let is_playing_this = self
                                                             .player
                                                             .current_path()
@@ -2202,7 +2237,7 @@ impl SoundBrowserApp {
                                                         if let Some(frac) = draw_mini_waveform_cell(
                                                             ui,
                                                             186.0,
-                                                            &a.waveform,
+                                                            &a.mini_waveform,
                                                             progress,
                                                         ) {
                                                             wave_seek_clicked =
@@ -2225,23 +2260,27 @@ impl SoundBrowserApp {
                                                                 .selectable(false)
                                                                 .truncate()
                                                                 .sense(Sense::click_and_drag())
+                                                        } else if *indented {
+                                                            egui::Label::new(format!(
+                                                                "    {}",
+                                                                entry.file_name
+                                                            ))
+                                                            .selectable(false)
+                                                            .truncate()
+                                                            .sense(Sense::click_and_drag())
                                                         } else {
-                                                            let name = if *indented {
-                                                                format!("    {}", entry.file_name)
-                                                            } else {
-                                                                entry.file_name.clone()
-                                                            };
-                                                            egui::Label::new(name)
+                                                            egui::Label::new(&entry.file_name)
                                                                 .selectable(false)
                                                                 .truncate()
                                                                 .sense(Sense::click_and_drag())
                                                         };
-                                                        let label_resp = ui
-                                                            .add(widget)
-                                                            .on_hover_text(format!(
+                                                        let label_resp = ui.add(widget);
+                                                        if label_resp.hovered() {
+                                                            label_resp.clone().on_hover_text(format!(
                                                                 "{}\n(Drag: import to Resolve | Ctrl+Drag: move to folder)",
                                                                 entry.display_path
                                                             ));
+                                                        }
                                                         if label_resp.clicked() {
                                                             row_clicked = Some(entry.id);
                                                         }
@@ -2273,35 +2312,51 @@ impl SoundBrowserApp {
                                         }
                                     });
                                     row.col(|ui| {
-                                        let text = match &entry.analysis {
-                                            Some(a) => a
-                                                .note
-                                                .as_ref()
-                                                .map(|n| n.format_display())
-                                                .unwrap_or_else(|| "-".to_string()),
-                                            None if entry.analysis_failed => "-".to_string(),
-                                            None => "...".to_string(),
-                                        };
-                                        ui.label(text);
+                                        match &entry.analysis {
+                                            Some(a) => {
+                                                if let Some(note) = &a.note {
+                                                    ui.label(note.format_display());
+                                                } else {
+                                                    ui.label("-");
+                                                }
+                                            }
+                                            None if entry.analysis_failed => {
+                                                ui.label("-");
+                                            }
+                                            None => {
+                                                ui.label("...");
+                                            }
+                                        }
                                     });
                                     row.col(|ui| {
-                                        let text = match &entry.analysis {
-                                            Some(a) => a
-                                                .bpm
-                                                .map(|b| format!("{:.2}", b))
-                                                .unwrap_or_else(|| "-".to_string()),
-                                            None if entry.analysis_failed => "-".to_string(),
-                                            None => "...".to_string(),
-                                        };
-                                        ui.label(text);
+                                        match &entry.analysis {
+                                            Some(a) => {
+                                                if let Some(b) = a.bpm {
+                                                    ui.label(format!("{:.2}", b));
+                                                } else {
+                                                    ui.label("-");
+                                                }
+                                            }
+                                            None if entry.analysis_failed => {
+                                                ui.label("-");
+                                            }
+                                            None => {
+                                                ui.label("...");
+                                            }
+                                        }
                                     });
                                     row.col(|ui| {
-                                        let text = match &entry.analysis {
-                                            Some(a) => format_duration(a.duration),
-                                            None if entry.analysis_failed => "-".to_string(),
-                                            None => "...".to_string(),
-                                        };
-                                        ui.label(text);
+                                        match &entry.analysis {
+                                            Some(a) => {
+                                                ui.label(format_duration(a.duration));
+                                            }
+                                            None if entry.analysis_failed => {
+                                                ui.label("-");
+                                            }
+                                            None => {
+                                                ui.label("...");
+                                            }
+                                        }
                                     });
                                     row.col(|ui| {
                                         ui.label(&entry.modified_display);
@@ -2618,9 +2673,10 @@ impl eframe::App for SoundBrowserApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_app_config();
-        if self.unsaved_cache_updates > 0 {
+        if self.cache_dirty || !self.pending_cache_deltas.is_empty() {
             save_waveform_cache(&self.waveform_cache);
-            self.unsaved_cache_updates = 0;
+            self.pending_cache_deltas.clear();
+            self.cache_dirty = false;
         }
     }
 }
@@ -2628,7 +2684,7 @@ impl eframe::App for SoundBrowserApp {
 fn draw_mini_waveform_cell(
     ui: &mut egui::Ui,
     width: f32,
-    peaks: &[(i8, i8)],
+    mini_peaks: &[u8],
     progress: Option<f32>,
 ) -> Option<f32> {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
@@ -2636,8 +2692,7 @@ fn draw_mini_waveform_cell(
 
     let pad_x = 3.0;
     let inner_w = (rect.width() - pad_x * 2.0).max(12.0);
-    let step_px = 3.0_f32;
-    let num_bars = (inner_w / step_px).floor().clamp(8.0, 80.0) as usize;
+    let num_bars = mini_peaks.len().max(1);
     let bar_w = 1.8_f32;
     let center_y = rect.center().y;
     let half_h = (rect.height() * 0.42).max(2.0);
@@ -2650,33 +2705,28 @@ fn draw_mini_waveform_cell(
     };
     let played_color = Color32::from_rgb(90, 212, 136);
 
-    let bucket_step = peaks.len() as f32 / num_bars as f32;
-    for i in 0..num_bars {
-        let start = ((i as f32) * bucket_step) as usize;
-        let end = (((i + 1) as f32) * bucket_step).ceil() as usize;
-        let end = end.min(peaks.len()).max(start + 1);
-        let mut amp_q = 0_u8;
-        for &(mn, mx) in &peaks[start..end] {
-            amp_q = amp_q.max(mn.unsigned_abs()).max(mx.unsigned_abs());
-        }
+    let mut mesh = egui::Mesh::default();
+    let step_x = inner_w / num_bars as f32;
+    let denom = (num_bars - 1).max(1) as f32;
+    for (i, &amp_q) in mini_peaks.iter().enumerate() {
         let amp = amp_q as f32 / 127.0;
         let h = (amp.clamp(0.05, 1.0) * half_h).max(1.2);
-        let t = i as f32 / (num_bars - 1).max(1) as f32;
-        let x = rect.left() + pad_x + (i as f32) * (inner_w / num_bars as f32);
+        let t = i as f32 / denom;
+        let x = rect.left() + pad_x + (i as f32) * step_x;
         let color = if progress.is_some_and(|p| t <= p) {
             played_color
         } else {
             base_color
         };
-        painter.rect_filled(
+        mesh.add_colored_rect(
             egui::Rect::from_min_max(
                 Pos2::new(x, center_y - h),
                 Pos2::new(x + bar_w, center_y + h),
             ),
-            0.5,
             color,
         );
     }
+    painter.add(egui::Shape::mesh(mesh));
 
     if let Some(p) = progress {
         let px = rect.left() + pad_x + p * inner_w;

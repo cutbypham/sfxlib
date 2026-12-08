@@ -34,6 +34,7 @@ impl Iterator for SeekablePcmSource {
         if self.cursor >= self.samples.len() {
             if self.looping {
                 self.cursor = 0;
+                self.played_frames.store(0, Ordering::Relaxed);
             } else {
                 return None;
             }
@@ -42,7 +43,10 @@ impl Iterator for SeekablePcmSource {
         self.cursor += 1;
         let ch = self.channels.max(1) as usize;
         if self.cursor % ch == 0 {
-            self.played_frames.store(self.cursor / ch, Ordering::Relaxed);
+            let frame = self.cursor / ch;
+            if frame & 0xFF == 0 || self.cursor >= self.samples.len() {
+                self.played_frames.store(frame, Ordering::Relaxed);
+            }
         }
         Some(sample)
     }
@@ -206,7 +210,11 @@ impl AudioPlayer {
     }
 
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
-        self.ensure_default_output();
+        if self.stream_handle.is_none()
+            || self.last_device_check.elapsed() >= Duration::from_millis(500)
+        {
+            self.ensure_default_output();
+        }
         let handle = self
             .stream_handle
             .as_ref()

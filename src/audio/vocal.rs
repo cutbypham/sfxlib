@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,6 +28,30 @@ struct StftScratch {
 }
 
 static STFT_SCRATCH: Mutex<Option<StftScratch>> = Mutex::new(None);
+static STFT_DATA_POOL: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
+
+struct PooledData(Option<Vec<f32>>);
+
+impl Drop for PooledData {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            if let Ok(mut pool) = STFT_DATA_POOL.lock() {
+                if pool.len() < 2 {
+                    pool.push(buf);
+                }
+            }
+        }
+    }
+}
+
+fn take_data_buf() -> Vec<f32> {
+    if let Ok(mut pool) = STFT_DATA_POOL.lock() {
+        if let Some(buf) = pool.pop() {
+            return buf;
+        }
+    }
+    vec![0.0_f32; 4 * DIM_F * DIM_T]
+}
 
 fn create_stft_scratch() -> StftScratch {
     let (fft, _) = get_stft_resources();
@@ -161,17 +186,25 @@ fn detect_vocal_audio(_path: &Path, samples: &[f32], sample_rate: u32) -> bool {
     let start = (pcm_44k.len() - CHUNK_SAMPLES) / 2;
     let window = &pcm_44k[start..start + CHUNK_SAMPLES];
 
-    let Ok(mut scratch_guard) = STFT_SCRATCH.lock() else {
+    let (input_rms, vocal_band_frac, data_guard) = {
+        let Ok(mut scratch_guard) = STFT_SCRATCH.lock() else {
+            return false;
+        };
+        let scratch = scratch_guard.get_or_insert_with(create_stft_scratch);
+        let (input_rms, vocal_band_frac) = build_mdx_stft_input(window, scratch);
+        if input_rms < 1e-4 || vocal_band_frac < 0.02 {
+            return false;
+        }
+        let next_buf = take_data_buf();
+        let filled = std::mem::replace(&mut scratch.data, next_buf);
+        (input_rms, vocal_band_frac, PooledData(Some(filled)))
+    };
+    let _ = vocal_band_frac;
+
+    let Some(data_slice) = data_guard.0.as_deref() else {
         return false;
     };
-    let scratch = scratch_guard.get_or_insert_with(create_stft_scratch);
-    let (input_rms, vocal_band_frac) = build_mdx_stft_input(window, scratch);
-    if input_rms < 1e-4 || vocal_band_frac < 0.02 {
-        return false;
-    }
-
-    let Ok(input_tensor) =
-        TensorRef::from_array_view(([1usize, 4, DIM_F, DIM_T], scratch.data.as_slice()))
+    let Ok(input_tensor) = TensorRef::from_array_view(([1usize, 4, DIM_F, DIM_T], data_slice))
     else {
         return false;
     };
@@ -298,12 +331,12 @@ fn build_mdx_stft_input(samples: &[f32], scratch: &mut StftScratch) -> (f32, f32
     (input_rms, vocal_band_frac)
 }
 
-fn resample_to_44k(samples: &[f32], src_rate: u32) -> Vec<f32> {
+fn resample_to_44k(samples: &[f32], src_rate: u32) -> Cow<'_, [f32]> {
     if src_rate == 0 || samples.is_empty() {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     }
     if src_rate == 44_100 {
-        return samples.to_vec();
+        return Cow::Borrowed(samples);
     }
     let ratio = src_rate as f64 / 44_100.0;
     let out_len = ((samples.len() as f64) / ratio).floor() as usize;
@@ -316,7 +349,7 @@ fn resample_to_44k(samples: &[f32], src_rate: u32) -> Vec<f32> {
         let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
         out.push(s0 + (s1 - s0) * frac);
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

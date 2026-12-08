@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::analysis::{quantize_peak, AudioAnalysis, DetectedNote};
+use crate::audio::analysis::{
+    compute_mini_waveform, quantize_peak, AudioAnalysis, DetectedNote, MINI_WAVEFORM_BARS,
+};
 
 fn default_true() -> bool {
     true
@@ -116,6 +118,7 @@ impl CachedSample {
             duration: Duration::from_nanos(self.duration_nanos.min(u64::MAX as u128) as u64),
             bpm: self.bpm,
             note,
+            mini_waveform: compute_mini_waveform(&self.waveform, MINI_WAVEFORM_BARS),
             waveform: self.waveform.clone(),
             has_vocal: self.has_vocal,
         }
@@ -157,7 +160,7 @@ pub fn load_waveform_cache() -> HashMap<String, CachedSample> {
     };
     let bin_path = dir.join("waveform_cache.bin");
     if let Ok(file) = File::open(&bin_path) {
-        if let Ok(cache) = bincode::deserialize_from(BufReader::new(file)) {
+        if let Ok(cache) = bincode::deserialize_from(BufReader::with_capacity(256 * 1024, file)) {
             let _ = fs::remove_file(dir.join("waveform_cache.json"));
             return cache;
         }
@@ -205,7 +208,9 @@ pub fn save_waveform_cache(cache: &HashMap<String, CachedSample>) {
         let tmp_path = dir.join("waveform_cache.bin.tmp");
         let bin_path = dir.join("waveform_cache.bin");
         if let Ok(file) = File::create(&tmp_path) {
-            if bincode::serialize_into(BufWriter::new(file), cache).is_ok() {
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            if bincode::serialize_into(&mut writer, cache).is_ok() {
+                drop(writer);
                 let _ = fs::rename(&tmp_path, &bin_path);
             } else {
                 let _ = fs::remove_file(&tmp_path);
@@ -214,21 +219,56 @@ pub fn save_waveform_cache(cache: &HashMap<String, CachedSample>) {
     }
 }
 
-/// Serialize and write `waveform_cache.json` on a dedicated background thread,
-/// coalescing queued snapshots so the UI thread never blocks on disk I/O.
-pub fn save_waveform_cache_async(cache: HashMap<String, CachedSample>) {
-    static SAVER_TX: OnceLock<mpsc::Sender<HashMap<String, CachedSample>>> = OnceLock::new();
-    let tx = SAVER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<HashMap<String, CachedSample>>();
+enum CacheSaverMsg {
+    Seed(HashMap<String, CachedSample>),
+    UpsertBatch(Vec<(String, CachedSample)>),
+}
+
+fn cache_saver_tx() -> &'static mpsc::Sender<CacheSaverMsg> {
+    static SAVER_TX: OnceLock<mpsc::Sender<CacheSaverMsg>> = OnceLock::new();
+    SAVER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<CacheSaverMsg>();
         std::thread::spawn(move || {
-            while let Ok(mut latest) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    latest = newer;
+            let mut state: Option<HashMap<String, CachedSample>> = None;
+            while let Ok(first) = rx.recv() {
+                let mut dirty = false;
+                let mut apply = |msg: CacheSaverMsg| match msg {
+                    CacheSaverMsg::Seed(map) => {
+                        state = Some(map);
+                    }
+                    CacheSaverMsg::UpsertBatch(batch) => {
+                        let map = state.get_or_insert_with(load_waveform_cache);
+                        for (k, v) in batch {
+                            map.insert(k, v);
+                        }
+                        dirty = true;
+                    }
+                };
+                apply(first);
+                while let Ok(more) = rx.try_recv() {
+                    apply(more);
                 }
-                save_waveform_cache(&latest);
+                if dirty {
+                    if let Some(ref map) = state {
+                        save_waveform_cache(map);
+                    }
+                }
             }
         });
         tx
-    });
-    let _ = tx.send(cache);
+    })
+}
+
+/// Seed the background cache saver with the initial cache loaded at startup.
+pub fn seed_waveform_cache_saver(cache: HashMap<String, CachedSample>) {
+    let _ = cache_saver_tx().send(CacheSaverMsg::Seed(cache));
+}
+
+/// Apply incremental cache updates on a dedicated background thread, coalescing queued
+/// batches so the UI thread never clones the entire cache or blocks on disk I/O.
+pub fn save_waveform_cache_deltas_async(deltas: Vec<(String, CachedSample)>) {
+    if deltas.is_empty() {
+        return;
+    }
+    let _ = cache_saver_tx().send(CacheSaverMsg::UpsertBatch(deltas));
 }

@@ -279,7 +279,6 @@ impl LibraryScanner {
                                 }
                                 Err(_) => false,
                             };
-                            thread::sleep(Duration::from_millis(20));
                             res
                         };
                         if active_gen.load(Ordering::Relaxed) == gen {
@@ -560,7 +559,11 @@ pub fn filter_samples(
             // Search across display_path + detected note + BPM + vocal/inst tag.
             haystack.clear();
             haystack.push_str(&e.display_path);
-            let display_char_len = e.display_path.chars().count() as u32;
+            let display_char_len = if e.display_path.is_ascii() {
+                e.display_path.len() as u32
+            } else {
+                e.display_path.chars().count() as u32
+            };
             if let Some(a) = &e.analysis {
                 if let Some(bpm) = a.bpm {
                     let _ = write!(haystack, " {:.0}bpm", bpm);

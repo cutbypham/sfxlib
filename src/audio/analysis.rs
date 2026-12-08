@@ -16,6 +16,8 @@ use symphonia::core::units::Time;
 
 /// Number of peak buckets generated for the waveform preview.
 pub const WAVEFORM_BUCKETS: usize = 2400;
+/// Number of precomputed bars for table-row mini-waveforms.
+pub const MINI_WAVEFORM_BARS: usize = 60;
 
 #[derive(Clone, Debug, Default)]
 pub struct AudioAnalysis {
@@ -24,7 +26,28 @@ pub struct AudioAnalysis {
     pub note: Option<DetectedNote>,
     /// Quantized `(min, max)` pairs in `[-127, 127]` for compact waveform rendering.
     pub waveform: Vec<(i8, i8)>,
+    /// Pre-decimated `0..=127` peak amplitudes for fast mini-waveform rendering.
+    pub mini_waveform: Vec<u8>,
     pub has_vocal: Option<bool>,
+}
+
+pub fn compute_mini_waveform(peaks: &[(i8, i8)], bars: usize) -> Vec<u8> {
+    if peaks.is_empty() || bars == 0 {
+        return Vec::new();
+    }
+    let bucket_step = peaks.len() as f32 / bars as f32;
+    let mut out = Vec::with_capacity(bars);
+    for i in 0..bars {
+        let start = ((i as f32) * bucket_step) as usize;
+        let end = (((i + 1) as f32) * bucket_step).ceil() as usize;
+        let end = end.min(peaks.len()).max(start + 1);
+        let mut amp_q = 0_u8;
+        for &(mn, mx) in &peaks[start..end] {
+            amp_q = amp_q.max(mn.unsigned_abs()).max(mx.unsigned_abs());
+        }
+        out.push(amp_q);
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -64,11 +87,13 @@ pub fn analyze_fast(path: &Path) -> Result<AudioAnalysis, String> {
             bpm: None,
             note: None,
             waveform: Vec::new(),
+            mini_waveform: Vec::new(),
             has_vocal: Some(false),
         });
     }
 
     let waveform = compute_waveform(&mono, WAVEFORM_BUCKETS);
+    let mini_waveform = compute_mini_waveform(&waveform, MINI_WAVEFORM_BARS);
 
     // Use up to 30s from the middle of longer tracks to skip quiet intros.
     let max_analysis_samples = (sample_rate as usize).saturating_mul(30);
@@ -88,6 +113,7 @@ pub fn analyze_fast(path: &Path) -> Result<AudioAnalysis, String> {
         bpm,
         note,
         waveform,
+        mini_waveform,
         has_vocal: None,
     })
 }
