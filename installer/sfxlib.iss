@@ -22,6 +22,7 @@ PrivilegesRequired=lowest
 AllowNoIcons=yes
 OutputDir=..\dist
 OutputBaseFilename=sfxlib-v{#AppVersion}-windows-x64-setup
+SetupIconFile=..\assets\sfxlib.ico
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
