@@ -6,6 +6,8 @@
 
 A fast, offline Windows sound & sample library browser built with Rust (`eframe`/`egui`, `rodio`, `symphonia`, `nucleo-matcher`, and `ort`).
 
+![sfxlib demo](assets/demo.jpg)
+
 ## Features
 - **High-Detail Waveform Preview & Seeking**: DaVinci Resolve-style green stereo waveform with red playhead and click-to-seek.
 - **Audio Playback**: Plays WAV, MP3, FLAC, OGG, AIFF, and M4A/AAC with Play/Pause, Stop, Loop, horizontal DAW dB fader (`-60 dB` to `0 dB`), and `AUTO-PLAY`.
