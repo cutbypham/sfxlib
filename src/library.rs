@@ -270,7 +270,7 @@ impl LibraryScanner {
                         let has_vocal = if let Some(hint) = vocal_hint_from_path(&path) {
                             hint
                         } else {
-                            match decode_vocal_slices(&path) {
+                            let res = match decode_vocal_slices(&path) {
                                 Ok((slices, sample_rate)) => {
                                     if active_gen.load(Ordering::Relaxed) != gen {
                                         continue;
@@ -278,7 +278,9 @@ impl LibraryScanner {
                                     detect_vocal_slices(&path, &slices, sample_rate)
                                 }
                                 Err(_) => false,
-                            }
+                            };
+                            thread::sleep(Duration::from_millis(20));
+                            res
                         };
                         if active_gen.load(Ordering::Relaxed) == gen {
                             let _ = tx.send(LibraryMessage::SampleVocalAnalyzed {

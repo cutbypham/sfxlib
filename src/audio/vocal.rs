@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ort::ep::DirectML;
 use ort::session::Session;
 use ort::value::TensorRef;
 use realfft::{RealFftPlanner, RealToComplex};
@@ -88,11 +87,9 @@ fn build_session() -> Option<Session> {
     let model_path = find_model_path()?;
     let env = ort::init().with_name("sound-browser").build().ok()?;
     let threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 6))
+        .map(|n| (n.get() / 3).clamp(1, 3))
         .unwrap_or(2);
     Session::builder(&env)
-        .ok()?
-        .with_execution_providers([DirectML::default().build()])
         .ok()?
         .with_intra_threads(threads)
         .ok()?
