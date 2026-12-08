@@ -1651,7 +1651,7 @@ impl SoundBrowserApp {
                         };
 
                         ui.horizontal(|ui| {
-                            let selected = is_active && self.folder_filter.is_none();
+                            let selected = is_active;
                             let remove_btn_w = 20.0_f32;
                             let spacing_x = ui.spacing().item_spacing.x;
                             let row_w = (ui.available_width() - remove_btn_w - spacing_x).max(60.0);
