@@ -5,6 +5,7 @@ mod audio;
 mod cache;
 mod drag_drop;
 mod library;
+mod updater;
 
 use std::sync::Arc;
 

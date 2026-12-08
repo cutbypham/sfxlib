@@ -20,6 +20,10 @@ use crate::library::{
     entry_has_vocal, filter_samples, FilteredSample, FolderNode, LibraryMessage, LibraryScanner,
     SampleEntry, VocalFilter,
 };
+use crate::updater::{
+    check_for_updates, download_update, launch_installer, UpdateInfo, UpdateMessage,
+    CURRENT_VERSION,
+};
 
 const SEARCH_INPUT_ID: &str = "fuzzy_search_input";
 
@@ -59,6 +63,14 @@ enum DisplayRow {
         filtered_idx: usize,
         indented: bool,
     },
+}
+
+enum UpdateStatus {
+    Checking,
+    UpToDate,
+    Available(UpdateInfo),
+    Downloading(String),
+    Error(String),
 }
 
 pub struct SoundBrowserApp {
@@ -106,6 +118,10 @@ pub struct SoundBrowserApp {
     internal_drag: Option<(usize, PathBuf, String)>,
     undo_stack: Vec<MoveRecord>,
     move_toast: Option<(String, Instant)>,
+
+    update_tx: crossbeam_channel::Sender<UpdateMessage>,
+    update_rx: Receiver<UpdateMessage>,
+    update_status: UpdateStatus,
 }
 
 impl SoundBrowserApp {
@@ -126,6 +142,9 @@ impl SoundBrowserApp {
         }
         player.set_looping(config.looping);
         let waveform_cache = load_waveform_cache();
+
+        let (update_tx, update_rx) = crossbeam_channel::unbounded();
+        check_for_updates(update_tx.clone(), cc.egui_ctx.clone());
 
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
@@ -166,6 +185,9 @@ impl SoundBrowserApp {
             internal_drag: None,
             undo_stack: Vec::new(),
             move_toast: None,
+            update_tx,
+            update_rx,
+            update_status: UpdateStatus::Checking,
         };
 
         if let Some(last_lib) = config.last_library.filter(|p| p.is_dir()) {
@@ -278,6 +300,37 @@ impl SoundBrowserApp {
         if let Some(when) = self.pending_rescan_at {
             if Instant::now() >= when {
                 self.rescan_current_library();
+            }
+        }
+    }
+
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.update_rx.try_recv() {
+            match msg {
+                UpdateMessage::CheckResult(Ok(Some(info))) => {
+                    self.update_status = UpdateStatus::Available(info);
+                }
+                UpdateMessage::CheckResult(Ok(None)) => {
+                    self.update_status = UpdateStatus::UpToDate;
+                }
+                UpdateMessage::CheckResult(Err(err)) => {
+                    self.update_status = UpdateStatus::Error(err);
+                }
+                UpdateMessage::ReadyToInstall(Ok(installer_path)) => {
+                    match launch_installer(&installer_path) {
+                        Ok(()) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.update_status = UpdateStatus::Error(err.clone());
+                            self.status_error = Some(err);
+                        }
+                    }
+                }
+                UpdateMessage::ReadyToInstall(Err(err)) => {
+                    self.update_status = UpdateStatus::Error(err.clone());
+                    self.status_error = Some(err);
+                }
             }
         }
     }
@@ -954,6 +1007,86 @@ impl SoundBrowserApp {
                     {
                         self.save_app_config();
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut trigger_check = false;
+                        let mut trigger_download: Option<(String, String)> = None;
+                        let mut open_url: Option<String> = None;
+
+                        match &self.update_status {
+                            UpdateStatus::Available(info) => {
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("Update v{}", info.version))
+                                        .color(Color32::WHITE)
+                                        .strong()
+                                        .small(),
+                                )
+                                .fill(Color32::from_rgb(46, 138, 86));
+                                let resp = ui.add(btn).on_hover_text(format!(
+                                    "Download and install v{} from GitHub Releases",
+                                    info.version
+                                ));
+                                if resp.clicked() {
+                                    if let Some(url) = &info.setup_url {
+                                        trigger_download =
+                                            Some((url.clone(), info.version.clone()));
+                                    } else {
+                                        open_url = Some(info.html_url.clone());
+                                    }
+                                }
+                            }
+                            UpdateStatus::Downloading(ver) => {
+                                ui.label(
+                                    RichText::new(format!("Updating v{}...", ver))
+                                        .small()
+                                        .color(Color32::from_rgb(150, 230, 175)),
+                                );
+                            }
+                            UpdateStatus::Checking => {
+                                ui.label(
+                                    RichText::new("Checking updates...")
+                                        .small()
+                                        .color(Color32::from_gray(145)),
+                                );
+                            }
+                            UpdateStatus::UpToDate => {
+                                if ui
+                                    .button(
+                                        RichText::new(format!("v{}", CURRENT_VERSION))
+                                            .small()
+                                            .color(Color32::from_gray(165)),
+                                    )
+                                    .on_hover_text("Up to date — click to check for updates")
+                                    .clicked()
+                                {
+                                    trigger_check = true;
+                                }
+                            }
+                            UpdateStatus::Error(err) => {
+                                if ui
+                                    .button(
+                                        RichText::new("Check Updates")
+                                            .small()
+                                            .color(Color32::from_gray(165)),
+                                    )
+                                    .on_hover_text(err)
+                                    .clicked()
+                                {
+                                    trigger_check = true;
+                                }
+                            }
+                        }
+
+                        if trigger_check {
+                            self.update_status = UpdateStatus::Checking;
+                            check_for_updates(self.update_tx.clone(), ctx.clone());
+                        } else if let Some((url, ver)) = trigger_download {
+                            self.update_status = UpdateStatus::Downloading(ver.clone());
+                            download_update(url, ver, self.update_tx.clone(), ctx.clone());
+                        } else if let Some(url) = open_url {
+                            ctx.open_url(egui::OpenUrl::new_tab(&url));
+                        }
+                    });
                 });
 
                 ui.add_space(4.0);
@@ -1773,6 +1906,7 @@ impl SoundBrowserApp {
 impl eframe::App for SoundBrowserApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_watcher();
+        self.poll_updater(ctx);
         let updated = self.poll_scanner();
         let tab_pressed = self.handle_keyboard(ctx);
 

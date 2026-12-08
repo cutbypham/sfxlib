@@ -20,6 +20,7 @@ A fast, offline Windows sound & sample library browser built with Rust (`eframe`
   - Hold **`Ctrl`** + drag (or press **`m`** for Vim-like Move Mode) to move tracks between folders with **`Undo (Ctrl+Z)`**.
 - **Keyboard Navigation**: `Tab` switches between `FOLDERS` and the sample list, `hjkl` / arrow keys navigate & seek `±5s`, `Ctrl+F` focuses search, `Space` toggles Play/Pause, `F5` refreshes.
 - **Live Folder Watcher & Disk Cache**: Watches your library folder for new files and caches everything in `%LOCALAPPDATA%\SoundBrowser\`.
+- **One-Click Auto-Update**: Checks GitHub Releases on startup and lets you download, silently install, and relaunch new versions right from the top bar.
 
 ## Install (Windows)
 
