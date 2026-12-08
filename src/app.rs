@@ -1793,7 +1793,7 @@ impl SoundBrowserApp {
                         });
                     })
                     .body(|body| {
-                        body.rows(22.0, self.display_rows.len(), |mut row| {
+                        body.rows(44.0, self.display_rows.len(), |mut row| {
                             match &self.display_rows[row.index()] {
                                 DisplayRow::FolderGroup {
                                     folder_rel,
@@ -2197,7 +2197,7 @@ fn draw_mini_waveform_cell(
     peaks: &[(f32, f32)],
     progress: Option<f32>,
 ) -> Option<f32> {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
     let painter = ui.painter_at(rect);
 
     let pad_x = 3.0;

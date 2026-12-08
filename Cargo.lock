@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "sfxlib"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "chrono",
  "crossbeam-channel",
