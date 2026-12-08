@@ -1440,7 +1440,7 @@ impl SoundBrowserApp {
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("folders_sidebar")
+        let panel_resp = egui::SidePanel::left("folders_sidebar")
             .default_width(250.0)
             .min_width(180.0)
             .show(ctx, |ui| {
@@ -1486,15 +1486,7 @@ impl SoundBrowserApp {
                 }
 
                 ui.add_space(8.0);
-                let folders_header = if self.active_pane == ActivePane::Folders {
-                    RichText::new("FOLDERS (ACTIVE)")
-                        .strong()
-                        .size(12.0)
-                        .color(Color32::from_rgb(100, 175, 255))
-                } else {
-                    RichText::new("FOLDERS").strong().size(12.0)
-                };
-                ui.label(folders_header);
+                ui.label(RichText::new("FOLDERS").strong().size(12.0));
                 ui.separator();
 
                 let mut clicked_folder: Option<String> = None;
@@ -1536,6 +1528,9 @@ impl SoundBrowserApp {
                     self.save_app_config();
                 }
             });
+        if self.active_pane == ActivePane::Folders {
+            draw_active_pane_border(ctx, panel_resp.response.rect);
+        }
     }
 
     fn render_bottom_panel(&self, ctx: &egui::Context) {
@@ -1587,7 +1582,7 @@ impl SoundBrowserApp {
     }
 
     fn render_main_panel(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let panel_resp = egui::CentralPanel::default().show(ctx, |ui| {
             // Fuzzy search bar
             ui.horizontal(|ui| {
                 ui.label("🔍");
@@ -1732,14 +1727,9 @@ impl SoundBrowserApp {
                 table
                     .header(24.0, |mut header| {
                         header.col(|ui| {
-                            let path_title = if self.active_pane == ActivePane::Samples {
-                                "Path (ACTIVE)"
-                            } else {
-                                "Path"
-                            };
                             if header_cell(
                                 ui,
-                                path_title,
+                                "Path",
                                 !is_searching && self.sort_col == SortColumn::Path,
                                 self.sort_asc,
                             ) && !is_searching
@@ -2111,7 +2101,29 @@ impl SoundBrowserApp {
                 }
             }
         });
+        if self.active_pane == ActivePane::Samples {
+            draw_active_pane_border(ctx, panel_resp.response.rect);
+        }
     }
+}
+
+fn draw_active_pane_border(ctx: &egui::Context, rect: egui::Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("active_pane_border"),
+    ));
+    let border_rect = rect.shrink(1.0);
+    // Subtle outer glow + crisp 0.5x red edge/corner border
+    painter.rect_stroke(
+        border_rect,
+        4.0,
+        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(235, 62, 54, 48)),
+    );
+    painter.rect_stroke(
+        border_rect,
+        4.0,
+        Stroke::new(0.75_f32, Color32::from_rgb(235, 62, 54)),
+    );
 }
 
 impl eframe::App for SoundBrowserApp {
