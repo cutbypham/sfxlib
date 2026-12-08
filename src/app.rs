@@ -178,7 +178,12 @@ impl SoundBrowserApp {
         visuals.faint_bg_color = Color32::from_rgb(37, 37, 40);
         visuals.selection.bg_fill = Color32::from_rgb(31, 90, 143);
         cc.egui_ctx.set_visuals(visuals);
-        cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
+        cc.egui_ctx.style_mut(|s| {
+            s.interaction.selectable_labels = false;
+            for font_id in s.text_styles.values_mut() {
+                font_id.size *= 1.25;
+            }
+        });
 
         let mut player = AudioPlayer::new();
         let status_error = player.init_error().map(ToString::to_string);
@@ -1204,7 +1209,10 @@ impl SoundBrowserApp {
                     } else {
                         "▶ Play"
                     };
-                    if ui.button(play_label).clicked() {
+                    if ui
+                        .add_sized(Vec2::new(78.0, 24.0), egui::Button::new(play_label))
+                        .clicked()
+                    {
                         if self.player.is_playing() || self.player.is_paused() {
                             self.player.toggle_pause();
                         } else if let Some(id) = self.selected_entry_id {
@@ -1652,7 +1660,7 @@ impl SoundBrowserApp {
                             let spacing_x = ui.spacing().item_spacing.x;
                             let row_w = (ui.available_width() - remove_btn_w - spacing_x).max(60.0);
                             let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(row_w, 22.0),
+                                Vec2::new(row_w, 26.0),
                                 egui::Sense::click(),
                             );
 
@@ -1677,7 +1685,7 @@ impl SoundBrowserApp {
                                 let count_galley = count_text.as_deref().map(|t| {
                                     ui.painter().layout_no_wrap(
                                         t.to_string(),
-                                        egui::FontId::proportional(11.0),
+                                        egui::FontId::proportional(13.0),
                                         if selected {
                                             Color32::from_gray(225)
                                         } else {
@@ -1700,7 +1708,7 @@ impl SoundBrowserApp {
                                 let label_max_w = (row_rect.width() - 12.0 - count_w).max(20.0);
                                 let label_galley = ui.painter().layout(
                                     label_text.clone(),
-                                    egui::FontId::proportional(13.0),
+                                    egui::FontId::proportional(15.5),
                                     text_color,
                                     label_max_w,
                                 );
@@ -2102,7 +2110,7 @@ impl SoundBrowserApp {
                         });
                     })
                     .body(|body| {
-                        body.rows(22.0, self.display_rows.len(), |mut row| {
+                        body.rows(26.0, self.display_rows.len(), |mut row| {
                             match &self.display_rows[row.index()] {
                                 DisplayRow::FolderGroup {
                                     folder_rel,
@@ -3126,8 +3134,9 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
     };
 
     for (key, file) in [
-        ("win_segoeui", "segoeui.ttf"),
+        ("win_seguisb", "seguisb.ttf"),
         ("win_tahoma", "tahoma.ttf"),
+        ("win_segoeui", "segoeui.ttf"),
         ("win_seguisym", "seguisym.ttf"),
         ("win_yugoth", "YuGothR.ttc"),
         ("win_msyh", "msyh.ttc"),
@@ -3139,12 +3148,13 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
     }
 
     if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        // Put Segoe UI first so Latin and Vietnamese share one consistent font
-        // instead of mixing Ubuntu-Light with fallback glyphs.
+        // Put Segoe UI Semibold + Tahoma first for crisp small-font legibility
+        // and consistent Latin + Vietnamese rendering.
         let mut ordered: Vec<String> = Vec::new();
         for key in [
-            "win_segoeui",
+            "win_seguisb",
             "win_tahoma",
+            "win_segoeui",
             "win_seguisym",
             "win_yugoth",
             "win_msyh",
