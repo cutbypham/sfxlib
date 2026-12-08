@@ -2,8 +2,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::source::SeekError;
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use symphonia::core::audio::SampleBuffer;
@@ -84,38 +85,119 @@ pub struct AudioPlayer {
     stream_handle: Option<OutputStreamHandle>,
     sink: Option<Sink>,
     current_path: Option<PathBuf>,
+    current_pcm: Option<(Arc<Vec<f32>>, u16, u32)>,
     current_sample_rate: u32,
     played_frames: Arc<AtomicUsize>,
     volume: f32,
     looping: bool,
     init_error: Option<String>,
+    current_device_name: Option<String>,
+    last_device_check: Instant,
+}
+
+fn default_output_device_name() -> Option<String> {
+    rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
 }
 
 impl AudioPlayer {
     pub fn new() -> Self {
+        let device_name = default_output_device_name();
         match OutputStream::try_default() {
             Ok((stream, handle)) => Self {
                 _stream: Some(stream),
                 stream_handle: Some(handle),
                 sink: None,
                 current_path: None,
+                current_pcm: None,
                 current_sample_rate: 44_100,
                 played_frames: Arc::new(AtomicUsize::new(0)),
                 volume: 0.85,
                 looping: false,
                 init_error: None,
+                current_device_name: device_name,
+                last_device_check: Instant::now(),
             },
             Err(e) => Self {
                 _stream: None,
                 stream_handle: None,
                 sink: None,
                 current_path: None,
+                current_pcm: None,
                 current_sample_rate: 44_100,
                 played_frames: Arc::new(AtomicUsize::new(0)),
                 volume: 0.85,
                 looping: false,
                 init_error: Some(format!("Audio output unavailable: {e}")),
+                current_device_name: device_name,
+                last_device_check: Instant::now(),
             },
+        }
+    }
+
+    /// Check if the system default audio output device changed (throttled to every 500 ms).
+    pub fn poll_device_change(&mut self) {
+        if self.last_device_check.elapsed() >= Duration::from_millis(500) {
+            self.ensure_default_output();
+        }
+    }
+
+    fn ensure_default_output(&mut self) {
+        self.last_device_check = Instant::now();
+        let latest_name = default_output_device_name();
+        if latest_name == self.current_device_name && self.stream_handle.is_some() {
+            return;
+        }
+        self.current_device_name = latest_name;
+
+        let was_playing = self.is_playing();
+        let was_paused = self.is_paused();
+        let resume_frames = self.played_frames.load(Ordering::Relaxed);
+
+        if let Some(old) = self.sink.take() {
+            old.stop();
+        }
+        self._stream = None;
+        self.stream_handle = None;
+
+        match OutputStream::try_default() {
+            Ok((stream, handle)) => {
+                self._stream = Some(stream);
+                self.stream_handle = Some(handle);
+                self.init_error = None;
+
+                if (was_playing || was_paused) && self.current_pcm.is_some() {
+                    if let (Some((samples, channels, sample_rate)), Some(h)) =
+                        (&self.current_pcm, &self.stream_handle)
+                    {
+                        let ch = (*channels).max(1) as usize;
+                        let max_frames = samples.len() / ch;
+                        let clamped_frames = resume_frames.min(max_frames);
+                        let played_frames = Arc::new(AtomicUsize::new(clamped_frames));
+                        let source = SeekablePcmSource {
+                            samples: Arc::clone(samples),
+                            channels: *channels,
+                            sample_rate: *sample_rate,
+                            cursor: clamped_frames * ch,
+                            looping: self.looping,
+                            played_frames: Arc::clone(&played_frames),
+                        };
+                        if let Ok(sink) = Sink::try_new(h) {
+                            sink.set_volume(self.volume);
+                            sink.append(source);
+                            if was_paused {
+                                sink.pause();
+                            }
+                            self.sink = Some(sink);
+                            self.played_frames = played_frames;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.init_error = Some(format!("Audio output unavailable: {e}"));
+            }
         }
     }
 
@@ -124,6 +206,7 @@ impl AudioPlayer {
     }
 
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
+        self.ensure_default_output();
         let handle = self
             .stream_handle
             .as_ref()
@@ -134,9 +217,10 @@ impl AudioPlayer {
         }
 
         let (samples, channels, sample_rate) = decode_interleaved(path)?;
+        let samples_arc = Arc::new(samples);
         let played_frames = Arc::new(AtomicUsize::new(0));
         let source = SeekablePcmSource {
-            samples: Arc::new(samples),
+            samples: Arc::clone(&samples_arc),
             channels,
             sample_rate,
             cursor: 0,
@@ -150,6 +234,7 @@ impl AudioPlayer {
 
         self.sink = Some(sink);
         self.current_path = Some(path.to_path_buf());
+        self.current_pcm = Some((samples_arc, channels, sample_rate));
         self.current_sample_rate = sample_rate.max(1);
         self.played_frames = played_frames;
         Ok(())
@@ -170,6 +255,7 @@ impl AudioPlayer {
             sink.stop();
         }
         self.current_path = None;
+        self.current_pcm = None;
         self.played_frames.store(0, Ordering::Relaxed);
     }
 

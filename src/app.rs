@@ -2116,6 +2116,7 @@ impl SoundBrowserApp {
 
 impl eframe::App for SoundBrowserApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.player.poll_device_change();
         self.poll_watcher();
         self.poll_updater(ctx);
         let updated = self.poll_scanner();
