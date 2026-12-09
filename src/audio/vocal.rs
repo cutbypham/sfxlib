@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,7 +28,9 @@ struct StftScratch {
     data: Vec<f32>,
 }
 
-static STFT_SCRATCH: Mutex<Option<StftScratch>> = Mutex::new(None);
+thread_local! {
+    static STFT_SCRATCH: RefCell<Option<StftScratch>> = const { RefCell::new(None) };
+}
 static STFT_DATA_POOL: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
 
 struct PooledData(Option<Vec<f32>>);
@@ -74,9 +77,6 @@ pub fn is_session_loaded() -> bool {
 pub fn unload_session() {
     if let Ok(mut guard) = MDX_SESSION.lock() {
         *guard = None;
-    }
-    if let Ok(mut scratch) = STFT_SCRATCH.lock() {
-        *scratch = None;
     }
     MDX_LOAD_FAILED.store(false, Ordering::Relaxed);
 }
@@ -186,19 +186,20 @@ fn detect_vocal_audio(_path: &Path, samples: &[f32], sample_rate: u32) -> bool {
     let start = (pcm_44k.len() - CHUNK_SAMPLES) / 2;
     let window = &pcm_44k[start..start + CHUNK_SAMPLES];
 
-    let (input_rms, vocal_band_frac, data_guard) = {
-        let Ok(mut scratch_guard) = STFT_SCRATCH.lock() else {
-            return false;
-        };
+    let (input_rms, vocal_band_frac, data_guard) = STFT_SCRATCH.with(|cell| {
+        let mut scratch_guard = cell.borrow_mut();
         let scratch = scratch_guard.get_or_insert_with(create_stft_scratch);
         let (input_rms, vocal_band_frac) = build_mdx_stft_input(window, scratch);
         if input_rms < 1e-4 || vocal_band_frac < 0.02 {
-            return false;
+            return (input_rms, vocal_band_frac, PooledData(None));
         }
         let next_buf = take_data_buf();
         let filled = std::mem::replace(&mut scratch.data, next_buf);
         (input_rms, vocal_band_frac, PooledData(Some(filled)))
-    };
+    });
+    if input_rms < 1e-4 || vocal_band_frac < 0.02 {
+        return false;
+    }
     let _ = vocal_band_frac;
 
     let Some(data_slice) = data_guard.0.as_deref() else {

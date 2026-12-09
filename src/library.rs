@@ -31,7 +31,6 @@ pub struct SampleEntry {
     pub file_name_lower: String,
     /// Relative folder path using `/` separators (empty string `""` for root).
     pub folder: String,
-    pub modified_display: String,
     pub modified_ts: i64,
     pub analysis: Option<AudioAnalysis>,
     pub analysis_failed: bool,
@@ -137,10 +136,11 @@ pub struct LibraryScanner {
     queue: Arc<(Mutex<ScanQueue>, Condvar)>,
     tx: Sender<LibraryMessage>,
     pub rx: Receiver<LibraryMessage>,
+    repaint_ctx: eframe::egui::Context,
 }
 
 impl LibraryScanner {
-    pub fn new() -> Self {
+    pub fn new(repaint_ctx: eframe::egui::Context) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let generation = Arc::new(AtomicU64::new(0));
         let queue = Arc::new((Mutex::new(ScanQueue::default()), Condvar::new()));
@@ -166,6 +166,7 @@ impl LibraryScanner {
             let active_gen = Arc::clone(&generation);
             let active_workers = Arc::clone(&active_workers);
             let tx = tx.clone();
+            let repaint_ctx = repaint_ctx.clone();
             thread::spawn(move || loop {
                 let job = {
                     let (lock, cvar) = &*queue;
@@ -240,6 +241,7 @@ impl LibraryScanner {
                                     id,
                                     result: Ok(analysis),
                                 });
+                                repaint_ctx.request_repaint();
                                 if already_decided.is_none() {
                                     let (lock, cvar) = &*queue;
                                     if let Ok(mut q) = lock.lock() {
@@ -259,6 +261,7 @@ impl LibraryScanner {
                                         id,
                                         result: Err(e),
                                     });
+                                    repaint_ctx.request_repaint();
                                 }
                             }
                         }
@@ -287,6 +290,7 @@ impl LibraryScanner {
                                 id,
                                 has_vocal,
                             });
+                            repaint_ctx.request_repaint();
                         }
                     }
                 }
@@ -298,6 +302,7 @@ impl LibraryScanner {
             queue,
             tx,
             rx,
+            repaint_ctx,
         }
     }
 
@@ -331,6 +336,7 @@ impl LibraryScanner {
         let active_gen = Arc::clone(&self.generation);
         let queue = Arc::clone(&self.queue);
         let tx = self.tx.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
 
         // Clear any leftover jobs from previous scan generations.
         if let Ok(mut q) = queue.0.lock() {
@@ -389,15 +395,13 @@ impl LibraryScanner {
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
 
-                let (modified_display, modified_ts) = entry
+                let modified_ts = entry
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .map(|st| {
-                        let dt: DateTime<Local> = st.into();
-                        (dt.format("%m/%d/%y, %I:%M %p").to_string(), dt.timestamp())
-                    })
-                    .unwrap_or_else(|| ("-".to_string(), 0));
+                    .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
 
                 let path_key = path.to_string_lossy().into_owned();
                 let file_name_lower = file_name.to_lowercase();
@@ -423,7 +427,6 @@ impl LibraryScanner {
                     file_name,
                     file_name_lower,
                     folder,
-                    modified_display,
                     modified_ts,
                     analysis: cached_analysis,
                     analysis_failed: false,
@@ -441,6 +444,7 @@ impl LibraryScanner {
             {
                 return;
             }
+            repaint_ctx.request_repaint();
 
             if let Ok(mut q) = queue.0.lock() {
                 for (id, path) in jobs {
@@ -455,6 +459,18 @@ impl LibraryScanner {
 
         gen
     }
+}
+
+pub fn format_modified_ts(ts: i64) -> String {
+    if ts <= 0 {
+        return "-".to_string();
+    }
+    DateTime::from_timestamp(ts, 0)
+        .map(|utc| {
+            let local: DateTime<Local> = utc.with_timezone(&Local);
+            local.format("%m/%d/%y, %I:%M %p").to_string()
+        })
+        .unwrap_or_else(|| "-".to_string())
 }
 
 pub fn count_audio_files(root: &Path) -> usize {

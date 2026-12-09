@@ -230,28 +230,61 @@ fn cache_saver_tx() -> &'static mpsc::Sender<CacheSaverMsg> {
         let (tx, rx) = mpsc::channel::<CacheSaverMsg>();
         std::thread::spawn(move || {
             let mut state: Option<HashMap<String, CachedSample>> = None;
-            while let Ok(first) = rx.recv() {
-                let mut dirty = false;
-                let mut apply = |msg: CacheSaverMsg| match msg {
-                    CacheSaverMsg::Seed(map) => {
-                        state = Some(map);
+            let mut pending_writes: usize = 0;
+
+            let apply = |msg: CacheSaverMsg,
+                         state: &mut Option<HashMap<String, CachedSample>>,
+                         pending_writes: &mut usize| match msg {
+                CacheSaverMsg::Seed(map) => {
+                    *state = Some(map);
+                }
+                CacheSaverMsg::UpsertBatch(batch) => {
+                    let count = batch.len();
+                    let map = state.get_or_insert_with(load_waveform_cache);
+                    for (k, v) in batch {
+                        map.insert(k, v);
                     }
-                    CacheSaverMsg::UpsertBatch(batch) => {
-                        let map = state.get_or_insert_with(load_waveform_cache);
-                        for (k, v) in batch {
-                            map.insert(k, v);
+                    *pending_writes += count;
+                }
+            };
+
+            loop {
+                let msg = if pending_writes > 0 {
+                    match rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(m) => Some(m),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(ref map) = state {
+                                save_waveform_cache(map);
+                            }
+                            pending_writes = 0;
+                            continue;
                         }
-                        dirty = true;
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(m) => Some(m),
+                        Err(_) => break,
                     }
                 };
-                apply(first);
-                while let Ok(more) = rx.try_recv() {
-                    apply(more);
-                }
-                if dirty {
-                    if let Some(ref map) = state {
-                        save_waveform_cache(map);
+
+                if let Some(first) = msg {
+                    apply(first, &mut state, &mut pending_writes);
+                    while let Ok(more) = rx.try_recv() {
+                        apply(more, &mut state, &mut pending_writes);
                     }
+                    if pending_writes >= 500 {
+                        if let Some(ref map) = state {
+                            save_waveform_cache(map);
+                        }
+                        pending_writes = 0;
+                    }
+                }
+            }
+
+            if pending_writes > 0 {
+                if let Some(ref map) = state {
+                    save_waveform_cache(map);
                 }
             }
         });

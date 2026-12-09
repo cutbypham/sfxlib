@@ -18,8 +18,8 @@ use crate::cache::{
 };
 use crate::drag_drop::start_file_drag;
 use crate::library::{
-    count_audio_files, entry_has_vocal, filter_samples, FilteredSample, FolderNode, LibraryMessage,
-    LibraryScanner, SampleEntry, VocalFilter,
+    count_audio_files, entry_has_vocal, filter_samples, format_modified_ts, FilteredSample,
+    FolderNode, LibraryMessage, LibraryScanner, SampleEntry, VocalFilter,
 };
 use crate::updater::{
     check_for_updates, download_update, launch_installer, UpdateInfo, UpdateMessage,
@@ -211,7 +211,7 @@ impl SoundBrowserApp {
         let mut app = Self {
             egui_ctx: cc.egui_ctx.clone(),
             player,
-            scanner: LibraryScanner::new(),
+            scanner: LibraryScanner::new(cc.egui_ctx.clone()),
             active_generation: 0,
             library_root: None,
             libraries,
@@ -567,7 +567,7 @@ impl SoundBrowserApp {
                         }
                         changed = true;
                     }
-                    if self.pending_cache_deltas.len() >= 50 {
+                    if self.pending_cache_deltas.len() >= 250 {
                         let deltas = std::mem::take(&mut self.pending_cache_deltas);
                         save_waveform_cache_deltas_async(deltas);
                     }
@@ -592,7 +592,7 @@ impl SoundBrowserApp {
                             changed = true;
                         }
                     }
-                    if self.pending_cache_deltas.len() >= 50 {
+                    if self.pending_cache_deltas.len() >= 250 {
                         let deltas = std::mem::take(&mut self.pending_cache_deltas);
                         save_waveform_cache_deltas_async(deltas);
                     }
@@ -664,8 +664,7 @@ impl SoundBrowserApp {
                 let first_entry = &self.entries[self.filtered_samples[indices[0]].index];
                 let first_matched = &self.filtered_samples[indices[0]].matched_indices;
                 let matched_in_folder = first_matched.iter().any(|&i| i < folder_char_len);
-                let matched_in_filename =
-                    first_entry.file_name.to_ascii_lowercase().contains(&q_lower);
+                let matched_in_filename = first_entry.file_name_lower.contains(&q_lower);
                 if matched_in_folder && !matched_in_filename {
                     grouped_folders.insert(folder_rel.clone());
                 }
@@ -2359,7 +2358,7 @@ impl SoundBrowserApp {
                                         }
                                     });
                                     row.col(|ui| {
-                                        ui.label(&entry.modified_display);
+                                        ui.label(format_modified_ts(entry.modified_ts));
                                     });
 
                                     let resp = row.response();
@@ -2657,13 +2656,11 @@ impl eframe::App for SoundBrowserApp {
             }
         });
 
-        // Keep repainting smoothly while audio is playing, background analysis is running,
-        // or a debounced folder rescan / toast is active. Otherwise sleep until input or
-        // watcher `ctx.request_repaint()`.
+        // Keep repainting smoothly while audio is playing or a debounced folder rescan /
+        // toast is active. Background analysis workers call `request_repaint()` directly
+        // when new results arrive.
+        let _ = updated;
         if self.player.is_playing()
-            || updated
-            || self.analyzed_count < self.entries.len()
-            || self.vocal_analyzed_count < self.entries.len()
             || self.pending_rescan_at.is_some()
             || self.move_toast.is_some()
         {
