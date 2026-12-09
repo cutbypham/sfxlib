@@ -298,6 +298,11 @@ impl AudioPlayer {
             .is_some_and(|s| !s.empty() && s.is_paused())
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.current_path.is_some()
+            && self.sink.as_ref().is_some_and(|s| s.empty())
+    }
+
     pub fn position(&self) -> Duration {
         let frames = self.played_frames.load(Ordering::Relaxed);
         Duration::from_secs_f64(frames as f64 / self.current_sample_rate.max(1) as f64)

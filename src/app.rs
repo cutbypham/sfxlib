@@ -135,6 +135,7 @@ pub struct SoundBrowserApp {
     scroll_to_selected: bool,
     scroll_to_folder: bool,
     auto_play: bool,
+    auto_play_next: bool,
     auto_switch_resolve: bool,
     path_col_width: f32,
     ui_zoom: f32,
@@ -239,6 +240,7 @@ impl SoundBrowserApp {
             scroll_to_selected: false,
             scroll_to_folder: false,
             auto_play: config.auto_play,
+            auto_play_next: config.auto_play_next && !config.looping,
             auto_switch_resolve: config.auto_switch_resolve,
             path_col_width: config.path_col_width.unwrap_or(360.0).max(220.0),
             ui_zoom,
@@ -355,6 +357,7 @@ impl SoundBrowserApp {
             vocal_overrides: self.vocal_overrides.clone(),
             volume: Some(self.player.volume()),
             looping: self.player.is_looping(),
+            auto_play_next: self.auto_play_next,
             auto_play: self.auto_play,
             auto_switch_resolve: self.auto_switch_resolve,
             path_col_width: Some(self.path_col_width),
@@ -1261,6 +1264,19 @@ impl SoundBrowserApp {
                     let mut looping = self.player.is_looping();
                     if ui.checkbox(&mut looping, "Loop").changed() {
                         self.player.set_looping(looping);
+                        if looping {
+                            self.auto_play_next = false;
+                        }
+                        self.save_app_config();
+                    }
+                    if ui
+                        .checkbox(&mut self.auto_play_next, "Auto-Play Next")
+                        .on_hover_text("Automatically play the next track when the current one finishes")
+                        .changed()
+                    {
+                        if self.auto_play_next {
+                            self.player.set_looping(false);
+                        }
                         self.save_app_config();
                     }
                     if ui.checkbox(&mut self.auto_play, "Auto-Play").changed() {
@@ -2526,6 +2542,24 @@ fn draw_active_pane_border(ctx: &egui::Context, layer_id: egui::LayerId, rect: e
 impl eframe::App for SoundBrowserApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.poll_device_change();
+        if self.auto_play_next && !self.player.is_looping() && self.player.is_finished() {
+            let current_pos = self.player.current_path().and_then(|cur_path| {
+                self.filtered_samples
+                    .iter()
+                    .position(|s| self.entries[s.index].path == cur_path)
+            });
+            if let Some(pos) = current_pos {
+                if pos + 1 < self.filtered_samples.len() {
+                    let next_id = self.filtered_samples[pos + 1].index;
+                    self.scroll_to_selected = true;
+                    self.select_sample(next_id, true);
+                } else {
+                    self.player.stop();
+                }
+            } else {
+                self.player.stop();
+            }
+        }
         self.poll_watcher();
         self.poll_updater(ctx);
         let updated = self.poll_scanner();

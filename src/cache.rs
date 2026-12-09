@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub volume: Option<f32>,
     #[serde(default)]
     pub looping: bool,
+    #[serde(default)]
+    pub auto_play_next: bool,
     #[serde(default = "default_true")]
     pub auto_play: bool,
     #[serde(default = "default_true")]
@@ -52,6 +54,7 @@ impl Default for AppConfig {
             vocal_overrides: HashMap::new(),
             volume: None,
             looping: false,
+            auto_play_next: false,
             auto_play: true,
             auto_switch_resolve: true,
             path_col_width: None,
