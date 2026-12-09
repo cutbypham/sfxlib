@@ -177,10 +177,51 @@ impl SoundBrowserApp {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(30, 30, 32);
-        visuals.extreme_bg_color = Color32::from_rgb(20, 20, 22);
-        visuals.faint_bg_color = Color32::from_rgb(37, 37, 40);
-        visuals.selection.bg_fill = Color32::from_rgb(31, 90, 143);
+        // DaVinci Resolve dark matte charcoal-slate palette
+        visuals.extreme_bg_color = Color32::from_rgb(24, 24, 27);
+        visuals.panel_fill = Color32::from_rgb(33, 33, 37);
+        visuals.window_fill = Color32::from_rgb(37, 37, 41);
+        visuals.faint_bg_color = Color32::from_rgb(40, 40, 45);
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(20, 20, 23));
+        visuals.window_rounding = egui::Rounding::same(4.0);
+        visuals.override_text_color = Some(Color32::from_rgb(214, 216, 222));
+        visuals.hyperlink_color = Color32::from_rgb(230, 104, 88);
+
+        // Selection & Resolve coral-red accent
+        visuals.selection.bg_fill = Color32::from_rgb(56, 78, 102);
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68));
+
+        let r3 = egui::Rounding::same(3.0);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(40, 40, 45);
+        visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(36, 36, 40);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 60));
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(190, 192, 198));
+        visuals.widgets.noninteractive.rounding = r3;
+
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(48, 48, 54);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 44, 50);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(62, 62, 70));
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 216, 222));
+        visuals.widgets.inactive.rounding = r3;
+
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(60, 60, 68);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 56, 64);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 94, 104));
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(242, 243, 246));
+        visuals.widgets.hovered.rounding = r3;
+
+        visuals.widgets.active.bg_fill = Color32::from_rgb(72, 72, 82);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(68, 68, 78);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68));
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.rounding = r3;
+
+        visuals.widgets.open.bg_fill = Color32::from_rgb(52, 52, 58);
+        visuals.widgets.open.weak_bg_fill = Color32::from_rgb(48, 48, 54);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 82, 92));
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.open.rounding = r3;
+
         cc.egui_ctx.set_visuals(visuals);
         cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
 
@@ -2492,8 +2533,8 @@ impl SoundBrowserApp {
                         .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -34.0))
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style())
-                                .fill(Color32::from_rgb(42, 46, 52))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(77, 166, 255)))
+                                .fill(Color32::from_rgb(37, 37, 41))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68)))
                                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -2582,7 +2623,8 @@ impl eframe::App for SoundBrowserApp {
                         .interactable(false)
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style())
-                                .fill(Color32::from_rgb(31, 90, 143))
+                                .fill(Color32::from_rgb(56, 78, 102))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68)))
                                 .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
                                     ui.label(
