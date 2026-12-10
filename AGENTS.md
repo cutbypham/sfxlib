@@ -38,3 +38,10 @@ Native Windows Rust sound/sample library browser (inspired by Sononym and DaVinc
   - `resp.hovered()` is `false` on drop targets during drag; use `ui.rect_contains_pointer(resp.rect)` instead.
   - The default `egui` font lacks several Unicode symbols (`▲`/`▼`/`✕`/`★`/`☆`), so vector shapes or ASCII are used.
 - **Persistence**: `config.json` saves `last_library`, `last_folder_filter`, `expanded_folders`, `favorites`, `vocal_overrides`, `volume`, `looping`, `auto_play`, and `auto_switch_resolve`.
+
+## Chat Aliases
+- **`ship`**: When the user says `ship`:
+  1. Bump the patch version in `Cargo.toml` (unless a specific version is requested).
+  2. Run `cargo build --release` (updates `Cargo.lock` and builds the release binary).
+  3. Commit the changes (including `Cargo.toml` and `Cargo.lock`) and `git push` to `origin main` (pushing a `Cargo.toml` version bump triggers `.github/workflows/release.yml` to create the GitHub Release).
+  4. Update the local install at `%LOCALAPPDATA%\Programs\sfxlib\sfxlib.exe` by copying `target\release\sfxlib.exe` (closing `sfxlib.exe` first if it's running, or asking the user to close it if locked).
