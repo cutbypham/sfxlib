@@ -187,9 +187,9 @@ impl SoundBrowserApp {
         visuals.override_text_color = Some(Color32::from_rgb(214, 216, 222));
         visuals.hyperlink_color = Color32::from_rgb(230, 104, 88);
 
-        // Selection & Resolve coral-red accent
+        // Selection highlight (keep normal text color on selected rows)
         visuals.selection.bg_fill = Color32::from_rgb(56, 78, 102);
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68));
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 216, 222));
 
         let r3 = egui::Rounding::same(3.0);
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(40, 40, 45);
