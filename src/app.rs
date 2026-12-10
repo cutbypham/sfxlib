@@ -1248,40 +1248,6 @@ impl SoundBrowserApp {
                 ui.add_space(4.0);
                 // Transport bar
                 ui.horizontal(|ui| {
-                    let play_label = if self.player.is_playing() {
-                        "⏸ Pause"
-                    } else {
-                        "▶ Play"
-                    };
-                    let (play_rect, play_resp) = ui.allocate_exact_size(
-                        Vec2::new(68.0, 20.0),
-                        egui::Sense::click(),
-                    );
-                    if ui.is_rect_visible(play_rect) {
-                        let visuals = ui.style().interact(&play_resp);
-                        ui.painter().rect(
-                            play_rect,
-                            visuals.rounding,
-                            visuals.weak_bg_fill,
-                            visuals.bg_stroke,
-                        );
-                        let galley = ui.painter().layout_no_wrap(
-                            play_label.to_owned(),
-                            egui::TextStyle::Button.resolve(ui.style()),
-                            visuals.text_color(),
-                        );
-                        let text_pos = play_rect.center() - galley.size() * 0.5;
-                        ui.painter().galley(text_pos, galley, visuals.text_color());
-                    }
-                    if play_resp.clicked() {
-                        if self.player.is_playing() || self.player.is_paused() {
-                            self.player.toggle_pause();
-                        } else if let Some(id) = self.selected_entry_id {
-                            self.select_sample(id, true);
-                        }
-                    }
-
-                    ui.separator();
                     let cur_amp = self.player.volume();
                     let mut db = if cur_amp <= 0.001 {
                         -60.0_f32

@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "sfxlib"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "bincode",
  "chrono",
