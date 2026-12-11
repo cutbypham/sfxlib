@@ -21,6 +21,7 @@ use crate::library::{
     count_audio_files, entry_has_vocal, filter_samples, format_modified_ts, FilteredSample,
     FolderNode, LibraryMessage, LibraryScanner, SampleEntry, VocalFilter,
 };
+use crate::theme::{apply_theme_visuals, ThemePalette};
 use crate::updater::{
     check_for_updates, download_update, launch_installer, UpdateInfo, UpdateMessage,
     CURRENT_VERSION,
@@ -139,6 +140,8 @@ pub struct SoundBrowserApp {
     auto_switch_resolve: bool,
     path_col_width: f32,
     ui_zoom: f32,
+    light_theme: bool,
+    palette: ThemePalette,
     move_mode: bool,
     show_shortcuts: bool,
     show_no_library_popup: bool,
@@ -176,58 +179,13 @@ impl SoundBrowserApp {
         configure_unicode_fonts(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
 
-        let mut visuals = egui::Visuals::dark();
-        // DaVinci Resolve dark matte charcoal-slate palette
-        visuals.extreme_bg_color = Color32::from_rgb(24, 24, 27);
-        visuals.panel_fill = Color32::from_rgb(33, 33, 37);
-        visuals.window_fill = Color32::from_rgb(37, 37, 41);
-        visuals.faint_bg_color = Color32::from_rgb(40, 40, 45);
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(20, 20, 23));
-        visuals.window_rounding = egui::Rounding::same(4.0);
-        visuals.override_text_color = Some(Color32::from_rgb(214, 216, 222));
-        visuals.hyperlink_color = Color32::from_rgb(230, 104, 88);
-
-        // Selection highlight (keep normal text color on selected rows)
-        visuals.selection.bg_fill = Color32::from_rgb(56, 78, 102);
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 216, 222));
-
-        let r3 = egui::Rounding::same(3.0);
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(40, 40, 45);
-        visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(36, 36, 40);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 60));
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(190, 192, 198));
-        visuals.widgets.noninteractive.rounding = r3;
-
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(48, 48, 54);
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 44, 50);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(62, 62, 70));
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(214, 216, 222));
-        visuals.widgets.inactive.rounding = r3;
-
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(60, 60, 68);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 56, 64);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 94, 104));
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(242, 243, 246));
-        visuals.widgets.hovered.rounding = r3;
-
-        visuals.widgets.active.bg_fill = Color32::from_rgb(72, 72, 82);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(68, 68, 78);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68));
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.active.rounding = r3;
-
-        visuals.widgets.open.bg_fill = Color32::from_rgb(52, 52, 58);
-        visuals.widgets.open.weak_bg_fill = Color32::from_rgb(48, 48, 54);
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 82, 92));
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.open.rounding = r3;
-
-        cc.egui_ctx.set_visuals(visuals);
-        cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
-
         let mut player = AudioPlayer::new();
         let status_error = player.init_error().map(ToString::to_string);
         let config = load_config();
+        let light_theme = config.light_theme;
+        let palette = ThemePalette::for_theme(light_theme);
+        apply_theme_visuals(&cc.egui_ctx, light_theme);
+        cc.egui_ctx.style_mut(|s| s.interaction.selectable_labels = false);
         let ui_zoom = config.ui_zoom.unwrap_or(1.0).clamp(0.6, 2.2);
         if (ui_zoom - 1.0).abs() > 0.001 {
             cc.egui_ctx.set_zoom_factor(ui_zoom);
@@ -285,6 +243,8 @@ impl SoundBrowserApp {
             auto_switch_resolve: config.auto_switch_resolve,
             path_col_width: config.path_col_width.unwrap_or(360.0).max(220.0),
             ui_zoom,
+            light_theme,
+            palette,
             move_mode: false,
             show_shortcuts: false,
             show_no_library_popup: false,
@@ -405,6 +365,7 @@ impl SoundBrowserApp {
             sort_col: Some(self.sort_col.as_str().to_string()),
             sort_asc: Some(self.sort_asc),
             ui_zoom: Some(self.ui_zoom),
+            light_theme: self.light_theme,
         });
     }
 
@@ -1254,7 +1215,7 @@ impl SoundBrowserApp {
                     } else {
                         (20.0 * cur_amp.log10()).clamp(-60.0, 0.0)
                     };
-                    let (changed, stopped) = daw_horizontal_fader(ui, &mut db);
+                    let (changed, stopped) = daw_horizontal_fader(ui, &mut db, &self.palette);
                     if changed {
                         let amp = if db <= -59.5 {
                             0.0
@@ -1303,7 +1264,7 @@ impl SoundBrowserApp {
                         let mut open_url: Option<String> = None;
 
                         if ui
-                            .button(RichText::new("GitHub").small().color(Color32::from_gray(175)))
+                            .button(RichText::new("GitHub").small().color(self.palette.top_btn_text))
                             .on_hover_text("Open sfxlib on GitHub (README, shortcuts & releases)")
                             .clicked()
                         {
@@ -1314,11 +1275,11 @@ impl SoundBrowserApp {
                             UpdateStatus::Available(info) => {
                                 let btn = egui::Button::new(
                                     RichText::new(format!("Update v{}", info.version))
-                                        .color(Color32::WHITE)
+                                        .color(self.palette.update_btn_text)
                                         .strong()
                                         .small(),
                                 )
-                                .fill(Color32::from_rgb(46, 138, 86));
+                                .fill(self.palette.update_btn_fill);
                                 let resp = ui.add(btn).on_hover_text(format!(
                                     "Download and install v{} from GitHub Releases",
                                     info.version
@@ -1353,14 +1314,14 @@ impl SoundBrowserApp {
                                 ui.label(
                                     RichText::new(label)
                                         .small()
-                                        .color(Color32::from_rgb(150, 230, 175)),
+                                        .color(self.palette.update_downloading_text),
                                 );
                             }
                             UpdateStatus::Checking => {
                                 ui.label(
                                     RichText::new("Checking updates...")
                                         .small()
-                                        .color(Color32::from_gray(145)),
+                                        .color(self.palette.muted_text),
                                 );
                             }
                             UpdateStatus::UpToDate => {
@@ -1368,7 +1329,7 @@ impl SoundBrowserApp {
                                     .button(
                                         RichText::new(format!("v{}", CURRENT_VERSION))
                                             .small()
-                                            .color(Color32::from_gray(165)),
+                                            .color(self.palette.top_btn_text),
                                     )
                                     .on_hover_text("Up to date — click to check for updates")
                                     .clicked()
@@ -1381,7 +1342,7 @@ impl SoundBrowserApp {
                                     .button(
                                         RichText::new("Check Updates")
                                             .small()
-                                            .color(Color32::from_gray(165)),
+                                            .color(self.palette.top_btn_text),
                                     )
                                     .on_hover_text(err)
                                     .clicked()
@@ -1392,11 +1353,28 @@ impl SoundBrowserApp {
                         }
 
                         if ui
-                            .button(RichText::new("Shortcuts").small().color(Color32::from_gray(175)))
+                            .button(RichText::new("Shortcuts").small().color(self.palette.top_btn_text))
                             .on_hover_text("Show keyboard shortcuts & controls")
                             .clicked()
                         {
                             self.show_shortcuts = !self.show_shortcuts;
+                        }
+
+                        let theme_lbl = if self.light_theme { "Dark" } else { "Light" };
+                        let theme_tip = if self.light_theme {
+                            "Switch to Dark Theme"
+                        } else {
+                            "Switch to Light Theme"
+                        };
+                        if ui
+                            .button(RichText::new(theme_lbl).small().color(self.palette.top_btn_text))
+                            .on_hover_text(theme_tip)
+                            .clicked()
+                        {
+                            self.light_theme = !self.light_theme;
+                            self.palette = ThemePalette::for_theme(self.light_theme);
+                            apply_theme_visuals(ctx, self.light_theme);
+                            self.save_app_config();
                         }
 
                         if trigger_check {
@@ -1425,17 +1403,17 @@ impl SoundBrowserApp {
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
+        let pal = self.palette;
         // DaVinci Resolve green waveform canvas
-        let bg_green = Color32::from_rgb(64, 126, 86);
-        painter.rect_filled(rect, 3.0, bg_green);
-        painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(38, 68, 48)));
+        painter.rect_filled(rect, 3.0, pal.wave_bg);
+        painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, pal.wave_border));
 
         let mid_y = rect.center().y;
         let top_center_y = rect.top() + rect.height() * 0.25;
         let bot_center_y = rect.top() + rect.height() * 0.75;
 
         // Subtle zero-crossing lines for L and R channels
-        let zero_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(25, 55, 36, 130));
+        let zero_stroke = Stroke::new(1.0_f32, pal.wave_zero_line);
         painter.line_segment(
             [Pos2::new(rect.left(), top_center_y), Pos2::new(rect.right(), top_center_y)],
             zero_stroke,
@@ -1447,7 +1425,7 @@ impl SoundBrowserApp {
         // Center channel divider
         painter.line_segment(
             [Pos2::new(rect.left(), mid_y), Pos2::new(rect.right(), mid_y)],
-            Stroke::new(1.2_f32, Color32::from_rgb(36, 56, 42)),
+            Stroke::new(1.2_f32, pal.wave_divider),
         );
 
         let mut click_seek: Option<(PathBuf, Duration)> = None;
@@ -1478,9 +1456,9 @@ impl SoundBrowserApp {
                         let ch_half_h = (rect.height() * 0.22).max(1.0);
                         let w = rect.width();
                         let target_cols = (w.ceil() as usize).clamp(2, peaks.len());
-                        let fill_color = Color32::from_rgb(218, 240, 224);
-                        let played_fill = Color32::from_rgb(238, 250, 240);
-                        let outline_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 78, 56));
+                        let fill_color = pal.wave_fill;
+                        let played_fill = pal.wave_played_fill;
+                        let outline_stroke = Stroke::new(1.0_f32, pal.wave_outline);
 
                         let cache_hit = self.cached_waveform_decimated.as_ref().is_some_and(
                             |(gen, id, cols, _)| {
@@ -1569,7 +1547,7 @@ impl SoundBrowserApp {
                         egui::Align2::CENTER_CENTER,
                         "Could not decode waveform",
                         egui::FontId::proportional(13.0),
-                        Color32::from_rgb(245, 190, 190),
+                        pal.wave_err_text,
                     );
                 } else {
                     painter.text(
@@ -1577,7 +1555,7 @@ impl SoundBrowserApp {
                         egui::Align2::CENTER_CENTER,
                         "Analyzing waveform...",
                         egui::FontId::proportional(13.0),
-                        Color32::from_rgb(220, 240, 226),
+                        pal.wave_info_text,
                     );
                 }
 
@@ -1586,11 +1564,11 @@ impl SoundBrowserApp {
                     let px = rect.left() + progress * rect.width();
                     painter.line_segment(
                         [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                        Stroke::new(3.0_f32, Color32::from_rgb(35, 35, 35)),
+                        Stroke::new(3.0_f32, pal.wave_playhead_shadow),
                     );
                     painter.line_segment(
                         [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                        Stroke::new(1.6_f32, Color32::from_rgb(220, 52, 48)),
+                        Stroke::new(1.6_f32, pal.wave_playhead),
                     );
                 }
 
@@ -1600,7 +1578,7 @@ impl SoundBrowserApp {
                         let hx = hover_pos.x.clamp(rect.left(), rect.right());
                         painter.line_segment(
                             [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
-                            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 175)),
+                            Stroke::new(1.2_f32, pal.wave_hover_line),
                         );
                         if !duration.is_zero() {
                             let frac = ((hx - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -1609,7 +1587,7 @@ impl SoundBrowserApp {
                             let galley = painter.layout_no_wrap(
                                 time_str,
                                 egui::FontId::monospace(10.5),
-                                Color32::WHITE,
+                                pal.wave_hover_pill_text,
                             );
                             let pill_w = galley.size().x + 8.0;
                             let pill_h = galley.size().y + 4.0;
@@ -1621,12 +1599,12 @@ impl SoundBrowserApp {
                             painter.rect_filled(
                                 pill_rect,
                                 2.5,
-                                Color32::from_rgba_unmultiplied(16, 24, 18, 210),
+                                pal.wave_hover_pill_bg,
                             );
                             painter.galley(
                                 Pos2::new(tx + 4.0, rect.top() + 6.0),
                                 galley,
-                                Color32::WHITE,
+                                pal.wave_hover_pill_text,
                             );
                         }
                     }
@@ -1664,7 +1642,7 @@ impl SoundBrowserApp {
                 egui::Align2::CENTER_CENTER,
                 "Open a sound library folder and select a sample to preview its waveform",
                 egui::FontId::proportional(13.0),
-                Color32::from_rgb(215, 235, 220),
+                pal.wave_info_text,
             );
         }
 
@@ -1711,7 +1689,7 @@ impl SoundBrowserApp {
                     ui.label(
                         RichText::new("No libraries added")
                             .small()
-                            .color(Color32::from_gray(140)),
+                            .color(self.palette.muted_text),
                     );
                 } else {
                     for lib_path in &self.libraries {
@@ -1760,9 +1738,9 @@ impl SoundBrowserApp {
                                         t.to_string(),
                                         egui::FontId::proportional(11.0),
                                         if selected {
-                                            Color32::from_gray(225)
+                                            self.palette.lib_selected_count
                                         } else {
-                                            Color32::from_gray(150)
+                                            self.palette.lib_count
                                         },
                                     )
                                 });
@@ -1772,9 +1750,9 @@ impl SoundBrowserApp {
                                     .unwrap_or(0.0);
 
                                 let text_color = if !exists {
-                                    Color32::from_gray(130)
+                                    self.palette.lib_missing_text
                                 } else if selected {
-                                    Color32::WHITE
+                                    self.palette.lib_selected_text
                                 } else {
                                     ui.visuals().text_color()
                                 };
@@ -1798,7 +1776,7 @@ impl SoundBrowserApp {
                                         row_rect.right() - 6.0 - cg.size().x,
                                         row_rect.center().y - cg.size().y * 0.5,
                                     );
-                                    painter.galley(c_pos, cg, Color32::from_gray(150));
+                                    painter.galley(c_pos, cg, self.palette.lib_count);
                                 }
                             }
 
@@ -1846,12 +1824,10 @@ impl SoundBrowserApp {
                                 };
                                 ui.painter().rect_filled(rect, 4.0, bg_color);
 
-                                let icon_gray = (165.0 + hover_t * 90.0).round() as u8;
-                                let icon_color = Color32::from_rgb(
-                                    icon_gray,
-                                    (165.0 + hover_t * 75.0).round() as u8,
-                                    (165.0 + hover_t * 75.0).round() as u8,
-                                );
+                                let base = self.palette.remove_icon_base as f32;
+                                let icon_r = (base + hover_t * (255.0 - base)).round() as u8;
+                                let icon_gb = (base + hover_t * (240.0 - base)).round() as u8;
+                                let icon_color = Color32::from_rgb(icon_r, icon_gb, icon_gb);
                                 let c = rect.center();
                                 let r = 4.2 + hover_t * 0.7;
                                 let stroke = Stroke::new(1.6_f32, icon_color);
@@ -1897,6 +1873,7 @@ impl SoundBrowserApp {
                 let current_filter = self.folder_filter.clone();
                 let is_dragging_sample = self.internal_drag.is_some();
 
+                let pal = &self.palette;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1912,6 +1889,7 @@ impl SoundBrowserApp {
                                     &mut self.scroll_to_folder,
                                     is_dragging_sample,
                                     &mut drop_target_folder,
+                                    pal,
                                 );
                             }
                         }
@@ -1941,7 +1919,7 @@ impl SoundBrowserApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some(err) = &self.status_error {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(240, 100, 100)).small());
+                        ui.label(RichText::new(err).color(self.palette.status_error).small());
                     } else if !self.entries.is_empty() && self.analyzed_count < self.entries.len() {
                         ui.label(
                             RichText::new(format!(
@@ -1950,7 +1928,7 @@ impl SoundBrowserApp {
                                 self.entries.len()
                             ))
                             .small()
-                            .color(Color32::from_gray(180)),
+                            .color(self.palette.status_text),
                         );
                     } else if !self.entries.is_empty()
                         && self.vocal_analyzed_count < self.entries.len()
@@ -1962,10 +1940,10 @@ impl SoundBrowserApp {
                                 self.entries.len()
                             ))
                             .small()
-                            .color(Color32::from_rgb(185, 165, 235)),
+                            .color(self.palette.status_vocal),
                         );
                     } else {
-                        ui.label(RichText::new("Ready").small().color(Color32::from_gray(160)));
+                        ui.label(RichText::new("Ready").small().color(self.palette.muted_text));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1976,7 +1954,7 @@ impl SoundBrowserApp {
                                 self.entries.len()
                             ))
                             .small()
-                            .color(Color32::from_gray(170)),
+                            .color(self.palette.status_text),
                         );
                     });
                 });
@@ -2017,7 +1995,7 @@ impl SoundBrowserApp {
                 Sense::hover(),
             );
             ui.painter()
-                .rect_filled(rect, 2.0, Color32::from_rgb(56, 98, 56));
+                .rect_filled(rect, 2.0, self.palette.filter_bar_bg);
 
             let mut clear_folder = false;
             let mut toggle_fav_filter = false;
@@ -2031,13 +2009,13 @@ impl SoundBrowserApp {
                             "Showing {} samples",
                             self.filtered_samples.len()
                         ))
-                        .color(Color32::WHITE)
+                        .color(self.palette.filter_bar_text)
                         .small(),
                     );
                     if let Some(folder) = &self.folder_filter {
                         ui.label(
                             RichText::new(format!("in folder '.../{}'", folder))
-                                .color(Color32::from_rgb(220, 245, 220))
+                                .color(self.palette.filter_bar_subtext)
                                 .small(),
                         );
                         if ui.small_button("Remove All Filters").clicked() {
@@ -2126,6 +2104,7 @@ impl SoundBrowserApp {
                     self.scroll_to_selected = false;
                 }
 
+                let pal = self.palette;
                 table
                     .header(24.0, |mut header| {
                         header.col(|ui| {
@@ -2134,6 +2113,7 @@ impl SoundBrowserApp {
                                 "Path",
                                 !is_searching && self.sort_col == SortColumn::Path,
                                 self.sort_asc,
+                                &pal,
                             ) && !is_searching
                             {
                                 sort_clicked = Some(SortColumn::Path);
@@ -2147,27 +2127,27 @@ impl SoundBrowserApp {
                             }
                         });
                         header.col(|ui| {
-                            if star_header_cell(ui, self.sort_col == SortColumn::Favorite, self.sort_asc) {
+                            if star_header_cell(ui, self.sort_col == SortColumn::Favorite, self.sort_asc, &pal) {
                                 sort_clicked = Some(SortColumn::Favorite);
                             }
                         });
                         header.col(|ui| {
-                            if header_cell(ui, "Type", self.sort_col == SortColumn::Vocal, self.sort_asc) {
+                            if header_cell(ui, "Type", self.sort_col == SortColumn::Vocal, self.sort_asc, &pal) {
                                 sort_clicked = Some(SortColumn::Vocal);
                             }
                         });
                         header.col(|ui| {
-                            if header_cell(ui, "Note", self.sort_col == SortColumn::Note, self.sort_asc) {
+                            if header_cell(ui, "Note", self.sort_col == SortColumn::Note, self.sort_asc, &pal) {
                                 sort_clicked = Some(SortColumn::Note);
                             }
                         });
                         header.col(|ui| {
-                            if header_cell(ui, "BPM", self.sort_col == SortColumn::Bpm, self.sort_asc) {
+                            if header_cell(ui, "BPM", self.sort_col == SortColumn::Bpm, self.sort_asc, &pal) {
                                 sort_clicked = Some(SortColumn::Bpm);
                             }
                         });
                         header.col(|ui| {
-                            if header_cell(ui, "Length", self.sort_col == SortColumn::Length, self.sort_asc) {
+                            if header_cell(ui, "Length", self.sort_col == SortColumn::Length, self.sort_asc, &pal) {
                                 sort_clicked = Some(SortColumn::Length);
                             }
                         });
@@ -2177,6 +2157,7 @@ impl SoundBrowserApp {
                                 "Date Modified",
                                 self.sort_col == SortColumn::Modified,
                                 self.sort_asc,
+                                &pal,
                             ) {
                                 sort_clicked = Some(SortColumn::Modified);
                             }
@@ -2197,7 +2178,7 @@ impl SoundBrowserApp {
                                     let shifted: Vec<u32> =
                                         matched_indices.iter().map(|&i| i + prefix_chars).collect();
                                     let full_text = format!("{}{}  ({})", prefix, folder_display, count);
-                                    let job = build_highlighted_path_job(&full_text, &shifted);
+                                    let job = build_highlighted_path_job(&full_text, &shifted, &pal);
 
                                     row.col(|ui| {
                                         let resp = ui.add(
@@ -2261,6 +2242,7 @@ impl SoundBrowserApp {
                                                             186.0,
                                                             &a.mini_waveform,
                                                             progress,
+                                                            &pal,
                                                         ) {
                                                             wave_seek_clicked =
                                                                 Some((entry.id, frac));
@@ -2277,6 +2259,7 @@ impl SoundBrowserApp {
                                                             let job = build_highlighted_path_job(
                                                                 &entry.display_path,
                                                                 &filtered.matched_indices,
+                                                                &pal,
                                                             );
                                                             egui::Label::new(job)
                                                                 .selectable(false)
@@ -2319,13 +2302,13 @@ impl SoundBrowserApp {
                                         );
                                     });
                                     row.col(|ui| {
-                                        if star_cell_button(ui, is_fav) {
+                                        if star_cell_button(ui, is_fav, &pal) {
                                             fav_toggled_path = Some(entry.path_key.clone());
                                         }
                                     });
                                     row.col(|ui| {
                                         if let Some(is_vocal) = vocal_state {
-                                            if vocal_badge_cell(ui, is_vocal) {
+                                            if vocal_badge_cell(ui, is_vocal, &pal) {
                                                 vocal_toggled =
                                                     Some((entry.path_key.clone(), is_vocal));
                                             }
@@ -2474,13 +2457,13 @@ impl SoundBrowserApp {
                     .interactable(false)
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style())
-                            .fill(Color32::from_rgb(38, 78, 52))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(100, 225, 135)))
+                            .fill(self.palette.move_banner_bg)
+                            .stroke(Stroke::new(1.0_f32, self.palette.move_banner_stroke))
                             .inner_margin(egui::Margin::symmetric(12.0, 6.0))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(badge_text)
-                                        .color(Color32::from_rgb(230, 250, 235))
+                                        .color(self.palette.move_banner_text)
                                         .strong()
                                         .small(),
                                 );
@@ -2499,12 +2482,12 @@ impl SoundBrowserApp {
                         .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -34.0))
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style())
-                                .fill(Color32::from_rgb(37, 37, 41))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68)))
+                                .fill(self.palette.toast_bg)
+                                .stroke(Stroke::new(1.0_f32, self.palette.toast_stroke))
                                 .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&msg).color(Color32::WHITE).small());
+                                        ui.label(RichText::new(&msg).color(self.palette.toast_text).small());
                                         if !self.undo_stack.is_empty()
                                             && ui.button("Undo (Ctrl+Z)").clicked()
                                         {
@@ -2589,13 +2572,13 @@ impl eframe::App for SoundBrowserApp {
                         .interactable(false)
                         .show(ctx, |ui| {
                             egui::Frame::popup(ui.style())
-                                .fill(Color32::from_rgb(56, 78, 102))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 82, 68)))
+                                .fill(self.palette.drag_ghost_bg)
+                                .stroke(Stroke::new(1.0_f32, self.palette.drag_ghost_stroke))
                                 .inner_margin(egui::Margin::symmetric(8.0, 4.0))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(format!("Move '{}'", name))
-                                            .color(Color32::WHITE)
+                                            .color(self.palette.drag_ghost_text)
                                             .small(),
                                     );
                                 });
@@ -2622,7 +2605,7 @@ impl eframe::App for SoundBrowserApp {
                     ui.label(
                         RichText::new("Add a folder containing audio files to start browsing.")
                             .small()
-                            .color(Color32::from_gray(170)),
+                            .color(self.palette.status_text),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -2676,7 +2659,7 @@ impl eframe::App for SoundBrowserApp {
                                             RichText::new(key)
                                                 .strong()
                                                 .monospace()
-                                                .color(Color32::from_rgb(130, 225, 165)),
+                                                .color(self.palette.shortcut_key_text),
                                         );
                                         ui.label(desc);
                                         ui.end_row();
@@ -2725,6 +2708,7 @@ fn draw_mini_waveform_cell(
     width: f32,
     mini_peaks: &[u8],
     progress: Option<f32>,
+    palette: &ThemePalette,
 ) -> Option<f32> {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 18.0), Sense::click());
     let painter = ui.painter_at(rect);
@@ -2738,11 +2722,11 @@ fn draw_mini_waveform_cell(
 
     let hovered = resp.hovered();
     let base_color = if hovered {
-        Color32::from_rgb(162, 184, 170)
+        palette.mini_wave_hover
     } else {
-        Color32::from_rgb(118, 134, 124)
+        palette.mini_wave_base
     };
-    let played_color = Color32::from_rgb(90, 212, 136);
+    let played_color = palette.mini_wave_played;
 
     let mut mesh = egui::Mesh::default();
     let step_x = inner_w / num_bars as f32;
@@ -2771,7 +2755,7 @@ fn draw_mini_waveform_cell(
         let px = rect.left() + pad_x + p * inner_w;
         painter.line_segment(
             [Pos2::new(px, rect.top() + 1.0), Pos2::new(px, rect.bottom() - 1.0)],
-            Stroke::new(1.5_f32, Color32::from_rgb(235, 70, 62)),
+            Stroke::new(1.5_f32, palette.mini_wave_playhead),
         );
     }
 
@@ -2780,7 +2764,7 @@ fn draw_mini_waveform_cell(
             let hx = pos.x.clamp(rect.left() + pad_x, rect.right() - pad_x);
             painter.line_segment(
                 [Pos2::new(hx, rect.top() + 1.0), Pos2::new(hx, rect.bottom() - 1.0)],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+                Stroke::new(1.0_f32, palette.mini_wave_hover_line),
             );
         }
     }
@@ -2795,17 +2779,21 @@ fn draw_mini_waveform_cell(
     None
 }
 
-fn build_highlighted_path_job(path: &str, matched_indices: &[u32]) -> egui::text::LayoutJob {
+fn build_highlighted_path_job(
+    path: &str,
+    matched_indices: &[u32],
+    palette: &ThemePalette,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let normal = TextFormat {
         font_id: FontId::proportional(13.0),
-        color: Color32::from_gray(215),
+        color: palette.path_text,
         ..Default::default()
     };
     let highlight = TextFormat {
         font_id: FontId::proportional(13.0),
-        color: Color32::from_rgb(255, 200, 60),
-        background: Color32::from_rgba_unmultiplied(255, 200, 60, 35),
+        color: palette.path_match_text,
+        background: palette.path_match_bg,
         ..Default::default()
     };
 
@@ -2835,7 +2823,7 @@ fn fader_frac_to_db(frac: f32) -> f32 {
     (-60.0 * inv).round()
 }
 
-fn daw_horizontal_fader(ui: &mut egui::Ui, db: &mut f32) -> (bool, bool) {
+fn daw_horizontal_fader(ui: &mut egui::Ui, db: &mut f32, palette: &ThemePalette) -> (bool, bool) {
     let db_text = if *db <= -59.5 {
         "-inf dB".to_string()
     } else {
@@ -2861,8 +2849,8 @@ fn daw_horizontal_fader(ui: &mut egui::Ui, db: &mut f32) -> (bool, bool) {
         Pos2::new(rect.left(), rect.center().y - 2.0),
         Pos2::new(rect.right(), rect.center().y + 2.0),
     );
-    painter.rect_filled(track_rect, 1.5, Color32::from_rgb(16, 16, 18));
-    painter.rect_stroke(track_rect, 1.5, Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 62)));
+    painter.rect_filled(track_rect, 1.5, palette.fader_track_bg);
+    painter.rect_stroke(track_rect, 1.5, Stroke::new(1.0_f32, palette.fader_track_stroke));
 
     // dB scale tick marks along the non-linear DAW curve (-50, -40, -30, -20, -15, -10, -5, 0)
     for tick_db in [-50.0_f32, -40.0, -30.0, -20.0, -15.0, -10.0, -5.0, 0.0] {
@@ -2873,7 +2861,7 @@ fn daw_horizontal_fader(ui: &mut egui::Ui, db: &mut f32) -> (bool, bool) {
                 Pos2::new(tx, track_rect.bottom() + 1.5),
                 Pos2::new(tx, track_rect.bottom() + 4.5),
             ],
-            Stroke::new(1.0_f32, Color32::from_gray(95)),
+            Stroke::new(1.0_f32, palette.fader_tick),
         );
     }
 
@@ -2884,34 +2872,26 @@ fn daw_horizontal_fader(ui: &mut egui::Ui, db: &mut f32) -> (bool, bool) {
         Pos2::new(cap_x, rect.center().y),
         Vec2::new(10.0, 13.0),
     );
-    painter.rect_filled(cap_rect, 1.5, Color32::from_gray(195));
-    painter.rect_stroke(cap_rect, 1.5, Stroke::new(1.0_f32, Color32::from_gray(45)));
+    painter.rect_filled(cap_rect, 1.5, palette.fader_cap_bg);
+    painter.rect_stroke(cap_rect, 1.5, Stroke::new(1.0_f32, palette.fader_cap_stroke));
     painter.line_segment(
         [
             Pos2::new(cap_x, cap_rect.top() + 2.0),
             Pos2::new(cap_x, cap_rect.bottom() - 2.0),
         ],
-        Stroke::new(1.0_f32, Color32::from_gray(40)),
+        Stroke::new(1.0_f32, palette.fader_cap_line),
     );
 
     (changed, resp.drag_stopped())
 }
 
-fn vocal_badge_cell(ui: &mut egui::Ui, is_vocal: bool) -> bool {
+fn vocal_badge_cell(ui: &mut egui::Ui, is_vocal: bool, palette: &ThemePalette) -> bool {
     let rect = ui.max_rect().shrink2(Vec2::new(4.0, 2.0));
     let resp = ui.allocate_rect(rect, Sense::click());
     let (bg, fg, text) = if is_vocal {
-        (
-            Color32::from_rgb(108, 64, 180),
-            Color32::from_rgb(240, 232, 255),
-            "Vocal",
-        )
+        (palette.badge_vocal_bg, palette.badge_vocal_fg, "Vocal")
     } else {
-        (
-            Color32::from_rgb(52, 60, 68),
-            Color32::from_rgb(165, 180, 195),
-            "Inst",
-        )
+        (palette.badge_inst_bg, palette.badge_inst_fg, "Inst")
     };
     ui.painter().rect_filled(rect, 3.0, bg);
     ui.painter().text(
@@ -2924,21 +2904,21 @@ fn vocal_badge_cell(ui: &mut egui::Ui, is_vocal: bool) -> bool {
     resp.on_hover_text("Click to toggle Vocal / Instrumental tag").clicked()
 }
 
-fn header_cell(ui: &mut egui::Ui, label: &str, active: bool, asc: bool) -> bool {
+fn header_cell(ui: &mut egui::Ui, label: &str, active: bool, asc: bool, palette: &ThemePalette) -> bool {
     let rect = ui.max_rect();
     let resp = ui.allocate_rect(rect, Sense::click());
     let bg = if resp.hovered() {
-        Color32::from_rgb(56, 56, 62)
+        palette.header_hover_bg
     } else {
-        Color32::from_rgb(44, 44, 48)
+        palette.header_bg
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, bg);
 
     let text_color = if active {
-        Color32::WHITE
+        palette.header_active_text
     } else {
-        Color32::from_gray(205)
+        palette.header_text
     };
     painter.text(
         rect.center(),
@@ -2964,27 +2944,27 @@ fn header_cell(ui: &mut egui::Ui, label: &str, active: bool, asc: bool) -> bool 
                 Pos2::new(cx + 3.5, cy - 2.5),
             ]
         };
-        painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(pts, palette.header_active_text, Stroke::NONE));
     }
 
     resp.clicked()
 }
 
-fn star_header_cell(ui: &mut egui::Ui, active: bool, asc: bool) -> bool {
+fn star_header_cell(ui: &mut egui::Ui, active: bool, asc: bool, palette: &ThemePalette) -> bool {
     let rect = ui.max_rect();
     let resp = ui.allocate_rect(rect, Sense::click());
     let bg = if resp.hovered() {
-        Color32::from_rgb(56, 56, 62)
+        palette.header_hover_bg
     } else {
-        Color32::from_rgb(44, 44, 48)
+        palette.header_bg
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, bg);
 
     let color = if active {
-        Color32::from_rgb(255, 200, 60)
+        palette.star_active
     } else {
-        Color32::from_gray(205)
+        palette.header_text
     };
     draw_star(painter, rect.center(), 5.5, true, color);
 
@@ -3004,21 +2984,21 @@ fn star_header_cell(ui: &mut egui::Ui, active: bool, asc: bool) -> bool {
                 Pos2::new(cx + 2.5, cy - 2.0),
             ]
         };
-        painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(pts, palette.header_active_text, Stroke::NONE));
     }
 
     resp.clicked()
 }
 
-fn star_cell_button(ui: &mut egui::Ui, is_fav: bool) -> bool {
+fn star_cell_button(ui: &mut egui::Ui, is_fav: bool, palette: &ThemePalette) -> bool {
     let rect = ui.max_rect();
     let resp = ui.allocate_rect(rect, Sense::click());
     let color = if is_fav {
-        Color32::from_rgb(255, 200, 60)
+        palette.star_active
     } else if resp.hovered() {
-        Color32::from_gray(200)
+        palette.star_hover
     } else {
-        Color32::from_gray(110)
+        palette.star_idle
     };
     draw_star(ui.painter(), rect.center(), 5.5, is_fav, color);
     resp.clicked()
@@ -3052,15 +3032,16 @@ fn full_width_folder_row(
     icon_and_name: &str,
     count_text: &str,
     is_selected: bool,
+    palette: &ThemePalette,
 ) -> egui::Response {
     let width = ui.available_width().max(40.0);
     let height = 20.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
     let bg = if is_selected {
-        Color32::from_rgb(31, 90, 143)
+        palette.folder_selected_bg
     } else if resp.hovered() {
-        Color32::from_rgb(48, 48, 54)
+        palette.folder_hovered_bg
     } else {
         Color32::TRANSPARENT
     };
@@ -3069,14 +3050,14 @@ fn full_width_folder_row(
     }
 
     let text_color = if is_selected {
-        Color32::WHITE
+        palette.folder_selected_text
     } else {
-        Color32::from_gray(210)
+        palette.folder_text
     };
     let count_color = if is_selected {
-        Color32::from_rgb(220, 235, 250)
+        palette.folder_selected_count
     } else {
-        Color32::from_gray(140)
+        palette.folder_count
     };
 
     let painter = ui.painter_at(rect);
@@ -3122,6 +3103,7 @@ fn render_folder_node(
     scroll_to_selected: &mut bool,
     is_dragging_sample: bool,
     drop_target_folder: &mut Option<String>,
+    palette: &ThemePalette,
 ) {
     let is_selected = active_filter == Some(node.full_rel_path.as_str());
     let label = format!("📁 {}", node.name);
@@ -3131,7 +3113,7 @@ fn render_folder_node(
         if is_dragging_sample && ui.rect_contains_pointer(resp.rect) {
             let r = resp.rect.shrink(0.5);
             ui.painter()
-                .rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(80, 200, 120, 45));
+                .rect_filled(r, 3.0, palette.drop_fill);
             let corners = [
                 r.left_top(),
                 r.right_top(),
@@ -3139,7 +3121,7 @@ fn render_folder_node(
                 r.left_bottom(),
                 r.left_top(),
             ];
-            let stroke = Stroke::new(1.5_f32, Color32::from_rgb(100, 225, 135));
+            let stroke = Stroke::new(1.5_f32, palette.drop_stroke);
             for seg in corners.windows(2) {
                 ui.painter()
                     .add(egui::Shape::dashed_line(&[seg[0], seg[1]], stroke, 5.0, 3.5));
@@ -3151,7 +3133,7 @@ fn render_folder_node(
     };
 
     if node.children.is_empty() {
-        let resp = full_width_folder_row(ui, &label, &count, is_selected);
+        let resp = full_width_folder_row(ui, &label, &count, is_selected, palette);
         handle_drop(&resp, ui, drop_target_folder);
         if is_selected && *scroll_to_selected {
             resp.scroll_to_me(Some(egui::Align::Center));
@@ -3168,7 +3150,7 @@ fn render_folder_node(
             egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
         let (_, _, body_res) = state
             .show_header(ui, |ui| {
-                let resp = full_width_folder_row(ui, &label, &count, is_selected);
+                let resp = full_width_folder_row(ui, &label, &count, is_selected, palette);
                 handle_drop(&resp, ui, drop_target_folder);
                 if is_selected && *scroll_to_selected {
                     resp.scroll_to_me(Some(egui::Align::Center));
@@ -3193,6 +3175,7 @@ fn render_folder_node(
                         scroll_to_selected,
                         is_dragging_sample,
                         drop_target_folder,
+                        palette,
                     );
                 }
             });

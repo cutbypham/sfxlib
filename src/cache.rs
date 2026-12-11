@@ -40,6 +40,8 @@ pub struct AppConfig {
     pub sort_col: Option<String>,
     pub sort_asc: Option<bool>,
     pub ui_zoom: Option<f32>,
+    #[serde(default)]
+    pub light_theme: bool,
 }
 
 impl Default for AppConfig {
@@ -61,6 +63,7 @@ impl Default for AppConfig {
             sort_col: None,
             sort_asc: None,
             ui_zoom: None,
+            light_theme: false,
         }
     }
 }
