@@ -3223,9 +3223,8 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
     };
 
     for (key, file) in [
-        ("win_seguisb", "seguisb.ttf"),
-        ("win_tahoma", "tahoma.ttf"),
         ("win_segoeui", "segoeui.ttf"),
+        ("win_tahoma", "tahoma.ttf"),
         ("win_seguisym", "seguisym.ttf"),
         ("win_consola", "consola.ttf"),
     ] {
@@ -3233,13 +3232,12 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
     }
 
     if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        // Put Segoe UI Semibold + Tahoma first for crisp small-font legibility
-        // and consistent Latin + Vietnamese rendering.
+        // Put Segoe UI Regular + Tahoma first for crisp, non-bold small-font
+        // legibility and consistent Latin + Vietnamese rendering.
         let mut ordered: Vec<String> = Vec::new();
         for key in [
-            "win_seguisb",
-            "win_tahoma",
             "win_segoeui",
+            "win_tahoma",
             "win_seguisym",
         ] {
             if fonts.font_data.contains_key(key) {
@@ -3253,9 +3251,8 @@ fn configure_unicode_fonts(ctx: &egui::Context) {
     let mut mono_ordered: Vec<String> = Vec::new();
     for key in [
         "win_consola",
-        "win_seguisb",
-        "win_tahoma",
         "win_segoeui",
+        "win_tahoma",
         "win_seguisym",
     ] {
         if fonts.font_data.contains_key(key) {
