@@ -2515,16 +2515,16 @@ impl SoundBrowserApp {
 
 fn draw_active_pane_border(ctx: &egui::Context, layer_id: egui::LayerId, rect: egui::Rect) {
     let painter = ctx.layer_painter(layer_id);
-    let border_rect = rect.shrink(1.0);
-    // Subtle outer glow + crisp 0.5x red edge/corner border
+    let border_rect = rect.shrink(0.5);
+    // Subtle outer glow + crisp 0.5x red edge/corner border flush with panel bounds
     painter.rect_stroke(
         border_rect,
-        4.0,
+        0.0,
         Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(235, 62, 54, 48)),
     );
     painter.rect_stroke(
         border_rect,
-        4.0,
+        0.0,
         Stroke::new(0.75_f32, Color32::from_rgb(235, 62, 54)),
     );
 }
