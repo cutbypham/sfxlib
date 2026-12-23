@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-windows
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -56,6 +60,8 @@ jobs:
       - name: Cache Cargo dependencies
         if: steps.ver.outputs.should_release == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
 
       - name: Build release binary
         if: steps.ver.outputs.should_release == 'true'
